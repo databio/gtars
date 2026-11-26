@@ -17,8 +17,82 @@ pub fn run_refget(matches: &ArgMatches) -> Result<()> {
         Some((super::cli::REFGET_LOCK_STATUS, sub)) => run_lock_status(sub),
         Some((super::cli::REFGET_VERIFY, sub)) => run_verify(sub),
         Some((super::cli::REFGET_COMPACT, sub)) => run_compact(sub),
+        Some((super::cli::REFGET_CACHE, sub)) => run_cache(sub),
         _ => unreachable!("refget subcommand not found"),
     }
+}
+
+fn run_cache(matches: &ArgMatches) -> Result<()> {
+    let store_path = matches.get_one::<String>("store").expect("store is required");
+    let remote = matches.get_one::<String>("remote").expect("remote is required");
+    let jobs = *matches.get_one::<usize>("jobs").unwrap_or(&0);
+    let as_json = matches.get_flag("json");
+
+    let mut store = RefgetStore::open_remote(store_path, remote).map_err(|e| {
+        anyhow::anyhow!("Failed to open remote store {} at {}: {}", remote, store_path, e)
+    })?;
+
+    let digests: Vec<String> = if let Some(vals) = matches.get_many::<String>("digest") {
+        vals.cloned().collect()
+    } else if let Some(path) = matches.get_one::<String>("digest_file") {
+        std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("Failed to read digest file {}: {}", path, e))?
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    } else if let Some(c) = matches.get_one::<String>("collection") {
+        let resolved = resolve_collection_arg(&store, c)?;
+        store
+            .get_collection(&resolved)
+            .map_err(|e| anyhow::anyhow!("Failed to load collection {}: {}", resolved, e))?
+            .sequences
+            .iter()
+            .map(|r| r.metadata().sha512t24u.clone())
+            .collect()
+    } else {
+        store
+            .list_sequences()
+            .map_err(|e| anyhow::anyhow!("Failed to list sequences: {}", e))?
+            .into_iter()
+            .map(|m| m.sha512t24u)
+            .collect()
+    };
+
+    let report = store
+        .cache_sequences(&digests, jobs)
+        .map_err(|e| anyhow::anyhow!("Failed to cache sequences: {:#}", e))?;
+
+    // Write the report before returning any error, so a failing exit status
+    // still leaves the failure listing for scripts to read.
+    if as_json {
+        let rendered = serde_json::to_string_pretty(&report)
+            .map_err(|e| anyhow::anyhow!("Failed to serialize cache report as JSON: {}", e))?;
+        println!("{}", rendered);
+    } else {
+        println!(
+            "requested {}, distinct {}, already cached {}, downloaded {} ({} bytes), failed {}",
+            report.requested,
+            report.distinct,
+            report.already_cached,
+            report.cached,
+            report.cached_bytes,
+            report.failed.len()
+        );
+        for f in &report.failed {
+            println!("FAILED\t{}\t{}", f.digest, f.reason);
+        }
+    }
+
+    if !report.is_ok() {
+        return Err(anyhow::anyhow!(
+            "{} of {} requested sequences were not cached",
+            report.failed.len(),
+            report.requested
+        ));
+    }
+    Ok(())
 }
 
 fn run_compact(matches: &ArgMatches) -> Result<()> {

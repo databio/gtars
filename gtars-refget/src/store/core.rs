@@ -164,6 +164,19 @@ impl RefgetStore {
         self.inner.load_sequence(&canonical_digest)
     }
 
+    /// Load the sequence index if needed, then download `digests` into the
+    /// local cache. See [`ReadonlyRefgetStore::cache_sequences`].
+    pub fn cache_sequences(&mut self, digests: &[String], jobs: usize) -> Result<CacheReport> {
+        Ok(self.plan_cache_sequences(digests)?.run(jobs))
+    }
+
+    /// Load the sequence index if needed, then plan a prefetch. See
+    /// [`ReadonlyRefgetStore::plan_cache_sequences`].
+    pub fn plan_cache_sequences(&mut self, digests: &[String]) -> Result<CacheJob> {
+        self.inner.ensure_sequence_index_loaded()?;
+        self.inner.plan_cache_sequences(digests)
+    }
+
     // =====================================================================
     // Lazy-loading read methods
     // =====================================================================

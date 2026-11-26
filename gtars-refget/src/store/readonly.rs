@@ -242,10 +242,76 @@ impl Read for ArcSliceReader {
     }
 }
 
+/// An HTTP agent: keeps a pool of open connections, so requests sharing one
+/// reuse them instead of paying a TCP + TLS handshake each.
+#[cfg(feature = "http")]
+type RemoteAgent = ureq::Agent;
+#[cfg(not(feature = "http"))]
+type RemoteAgent = ();
+
+#[cfg(not(feature = "http"))]
+fn remote_agent() -> RemoteAgent {}
+
+/// The HTTP agent for remote store reads. Connect and response-header
+/// timeouts only: a chromosome body can take minutes, so the body read has no
+/// limit. Keeps up to 64 idle connections per host, so a pool of parallel
+/// downloads sharing the agent can each keep its own.
+#[cfg(feature = "http")]
+fn remote_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(std::time::Duration::from_secs(30)))
+        .timeout_recv_response(Some(std::time::Duration::from_secs(60)))
+        .max_idle_connections(64)
+        .max_idle_connections_per_host(64)
+        .build()
+        .into()
+}
+
+/// Join a remote base URL and a store-relative path.
+#[cfg(feature = "http")]
+fn remote_url(remote: &str, relpath: &str) -> String {
+    if remote.ends_with('/') {
+        format!("{}{}", remote, relpath)
+    } else {
+        format!("{}/{}", remote, relpath)
+    }
+}
+
+/// GET a whole remote file as a stream. Returns the reader and the
+/// `Content-Length`, if the server sent one for an uncompressed body.
+///
+/// Asks for `Accept-Encoding: identity`: if a server compressed the body
+/// anyway, `Content-Length` would be the compressed size, so it is dropped.
+#[cfg(feature = "http")]
+fn open_remote_file_with(
+    agent: &RemoteAgent,
+    remote: &str,
+    relpath: &str,
+) -> Result<(Box<dyn Read + Send>, Option<u64>)> {
+    ReadonlyRefgetStore::sanitize_relative_path(relpath)?;
+    let url = remote_url(remote, relpath);
+    let response = agent
+        .get(&url)
+        .header("Accept-Encoding", "identity")
+        .call()
+        .map_err(|e| anyhow!("Failed to fetch from remote: {}", e))?;
+    let headers = response.headers();
+    let content_len = if headers.contains_key("content-encoding") {
+        None
+    } else {
+        headers
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    };
+    Ok((Box::new(response.into_body().into_reader()), content_len))
+}
+
 /// Open a bounded HTTP byte range against a remote refget store and return
 /// a `Read` yielding exactly `byte_end - byte_start` bytes.
 #[cfg(feature = "http")]
-fn open_remote_range(
+fn open_remote_range_with(
+    agent: &RemoteAgent,
     remote: &str,
     relpath: &Path,
     byte_start: u64,
@@ -254,22 +320,14 @@ fn open_remote_range(
     let relpath_str = relpath
         .to_str()
         .ok_or_else(|| anyhow!("Non-UTF8 sequence path"))?;
-    let url = if remote.ends_with('/') {
-        format!("{}{}", remote, relpath_str)
-    } else {
-        format!("{}/{}", remote, relpath_str)
-    };
+    let url = remote_url(remote, relpath_str);
 
     let byte_len = byte_end - byte_start;
     let last_byte = byte_end.saturating_sub(1);
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(std::time::Duration::from_secs(30)))
-        .timeout_recv_response(Some(std::time::Duration::from_secs(60)))
-        .build()
-        .into();
     let response = agent
         .get(&url)
         .header("Range", &format!("bytes={}-{}", byte_start, last_byte))
+        .header("Accept-Encoding", "identity")
         .call()
         .map_err(|e| anyhow!("Failed to open remote byte range: {}", e))?;
 
@@ -293,7 +351,19 @@ fn open_remote_range(
 }
 
 #[cfg(not(feature = "http"))]
-fn open_remote_range(
+fn open_remote_file_with(
+    _agent: &RemoteAgent,
+    _remote: &str,
+    _relpath: &str,
+) -> Result<(Box<dyn Read + Send>, Option<u64>)> {
+    Err(anyhow!(
+        "Remote streaming requires the 'http' feature to be enabled"
+    ))
+}
+
+#[cfg(not(feature = "http"))]
+fn open_remote_range_with(
+    _agent: &RemoteAgent,
     _remote: &str,
     _relpath: &Path,
     _byte_start: u64,
@@ -302,6 +372,25 @@ fn open_remote_range(
     Err(anyhow!(
         "Remote streaming requires the 'http' feature to be enabled"
     ))
+}
+
+/// [`open_remote_file_with`] on a fresh agent (one connection per call).
+#[cfg(feature = "http")]
+pub(crate) fn open_remote_file(
+    remote: &str,
+    relpath: &str,
+) -> Result<(Box<dyn Read + Send>, Option<u64>)> {
+    open_remote_file_with(&remote_agent(), remote, relpath)
+}
+
+/// [`open_remote_range_with`] on a fresh agent (one connection per call).
+fn open_remote_range(
+    remote: &str,
+    relpath: &Path,
+    byte_start: u64,
+    byte_end: u64,
+) -> Result<Box<dyn Read + Send>> {
+    open_remote_range_with(&remote_agent(), remote, relpath, byte_start, byte_end)
 }
 
 /// Core refget store with `&self` read methods, suitable for `Arc` sharing in servers.
@@ -566,6 +655,170 @@ pub(crate) enum StoreSide {
 /// Path of a sealed pack file, relative to the store root.
 fn pack_relpath(pack: &str) -> PathBuf {
     PathBuf::from(format!("packs/{}.pack", pack))
+}
+
+// =========================================================================
+// Prefetch into the local cache (cache_sequences)
+// =========================================================================
+
+/// Default worker count for [`CacheJob::run`] when `jobs == 0`. Downloads are
+/// network-bound, so this is not tied to the CPU count.
+const CACHE_DEFAULT_JOBS: usize = 8;
+
+/// What [`ReadonlyRefgetStore::cache_sequences`] did.
+#[derive(Debug, Default, Clone, serde::Serialize)]
+pub struct CacheReport {
+    /// Digests asked for, duplicates and unresolvable ones included.
+    pub requested: usize,
+    /// Distinct sequences they resolved to.
+    pub distinct: usize,
+    /// Of those, already on local disk when the call began.
+    pub already_cached: usize,
+    /// Of those, downloaded by this call.
+    pub cached: usize,
+    /// Bytes written by this call.
+    pub cached_bytes: u64,
+    /// Digests not resolved or not downloaded, sorted by digest.
+    pub failed: Vec<CacheFailure>,
+}
+
+impl CacheReport {
+    /// True when every requested digest is now on local disk.
+    pub fn is_ok(&self) -> bool {
+        self.failed.is_empty()
+    }
+}
+
+/// One digest [`ReadonlyRefgetStore::cache_sequences`] could not cache.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CacheFailure {
+    /// The digest as given (if it did not resolve) or its sha512t24u.
+    pub digest: String,
+    pub reason: String,
+}
+
+/// Where one pending sequence comes from on the remote.
+#[derive(Debug)]
+enum CacheSource {
+    /// A whole standalone file at this relative path.
+    File { relpath: String },
+    /// A span of a pack file.
+    PackSpan { relpath: PathBuf, offset: u64, len: u64 },
+}
+
+#[derive(Debug)]
+struct CacheItem {
+    /// Canonical sha512t24u.
+    digest: String,
+    /// Full local path of the cached `.seq`.
+    dest: PathBuf,
+    source: CacheSource,
+    /// Stored size, if known (`None` for a standalone Zstd record).
+    expected_len: Option<u64>,
+    /// Sort key: expected size, or the sequence length when unknown.
+    size_hint: u64,
+}
+
+/// A planned prefetch, from [`ReadonlyRefgetStore::plan_cache_sequences`].
+///
+/// Owns everything it needs and holds no reference to the store, so it can
+/// run after the store borrow (or a mutex guard over the store) is released.
+#[derive(Debug)]
+pub struct CacheJob {
+    remote: Option<String>,
+    /// Sorted largest first.
+    items: Vec<CacheItem>,
+    /// Counts and failures known at planning time.
+    report: CacheReport,
+    quiet: bool,
+}
+
+impl CacheJob {
+    /// Number of sequences this job will download.
+    pub fn pending(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Download every pending sequence, `jobs` at a time (`0` = auto, 8), and
+    /// return the final report. Per-item failures go in the report.
+    pub fn run(mut self, jobs: usize) -> CacheReport {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let items = std::mem::take(&mut self.items);
+        let mut report = std::mem::take(&mut self.report);
+        if !items.is_empty() {
+            let remote = self.remote.clone().unwrap_or_default();
+            // One agent for every worker, so downloads reuse connections
+            // (a store with thousands of small records would otherwise pay
+            // a TLS handshake per file).
+            let agent = remote_agent();
+            let n = if jobs == 0 { CACHE_DEFAULT_JOBS } else { jobs }
+                .min(items.len())
+                .max(1);
+            let next = AtomicUsize::new(0);
+            let outcomes: Mutex<Vec<(usize, Result<u64>)>> =
+                Mutex::new(Vec::with_capacity(items.len()));
+            std::thread::scope(|scope| {
+                for _ in 0..n {
+                    scope.spawn(|| loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { break };
+                        let r = download_cache_item(&agent, &remote, item);
+                        outcomes.lock().unwrap().push((i, r));
+                    });
+                }
+            });
+            for (i, r) in outcomes.into_inner().unwrap() {
+                match r {
+                    Ok(bytes) => {
+                        report.cached += 1;
+                        report.cached_bytes += bytes;
+                    }
+                    Err(e) => report.failed.push(CacheFailure {
+                        digest: items[i].digest.clone(),
+                        reason: format!("{e:#}"),
+                    }),
+                }
+            }
+        }
+        report.failed.sort_by(|a, b| a.digest.cmp(&b.digest));
+        if !self.quiet {
+            eprintln!(
+                "cache_sequences: {} distinct, {} already cached, {} downloaded ({} bytes), {} failed",
+                report.distinct,
+                report.already_cached,
+                report.cached,
+                report.cached_bytes,
+                report.failed.len()
+            );
+        }
+        report
+    }
+}
+
+/// Stream one sequence from the remote into its cache path, by temp file and
+/// rename. Never holds the record in memory. A body whose length does not match
+/// what the server or the store said it should be publishes nothing.
+fn download_cache_item(agent: &RemoteAgent, remote: &str, item: &CacheItem) -> Result<u64> {
+    use std::io::Write;
+    let (mut reader, content_len) = match &item.source {
+        CacheSource::File { relpath } => open_remote_file_with(agent, remote, relpath)?,
+        CacheSource::PackSpan { relpath, offset, len } => (
+            open_remote_range_with(agent, remote, relpath, *offset, offset + len)?,
+            Some(*len),
+        ),
+    };
+    super::atomic::publish_with_nosync(&item.dest, |file| {
+        let mut w = std::io::BufWriter::with_capacity(1 << 20, file);
+        let n = std::io::copy(&mut reader, &mut w)?;
+        w.flush()?;
+        for want in [content_len, item.expected_len].into_iter().flatten() {
+            if n != want {
+                anyhow::bail!("short download: got {n} of {want} bytes");
+            }
+        }
+        Ok(n)
+    })
 }
 
 /// Result of [`ReadonlyRefgetStore::compact`].
@@ -2481,6 +2734,134 @@ impl ReadonlyRefgetStore {
         Ok(total)
     }
 
+    /// Download the stored bytes of `digests` into the local cache directory,
+    /// `jobs` at a time (`0` = auto, 8), without loading them into memory. The
+    /// on-disk sibling of [`load_resident`](Self::load_resident): after this
+    /// call returns, later reads of these sequences make no remote requests.
+    ///
+    /// - Digests may be sha512t24u, `SQ.`-prefixed, or MD5. Duplicates are
+    ///   collapsed; sequences already on local disk are skipped.
+    /// - Downloads run largest first, so the slowest start first. Works with
+    ///   standalone and packed remotes; the cached form is always a standalone
+    ///   `.seq` file.
+    /// - Unknown digests and failed downloads are reported in
+    ///   [`CacheReport::failed`], not raised.
+    /// - On a store with no remote, every known digest is already local, so
+    ///   this is a no-op that counts them as `already_cached`.
+    /// - Returns `Err` only when the sequence index is not loaded, a remote
+    ///   store has no cache directory, or a packed remote's index cannot be
+    ///   fetched.
+    /// - Checks byte counts, not digests; use
+    ///   [`verify_sequences`](Self::verify_sequences) for that.
+    /// - Safe to run in several processes on one cache: two may download the
+    ///   same sequence, but files are published by rename, so a reader never
+    ///   sees a partial file.
+    pub fn cache_sequences(&self, digests: &[String], jobs: usize) -> Result<CacheReport> {
+        Ok(self.plan_cache_sequences(digests)?.run(jobs))
+    }
+
+    /// Plan a [`cache_sequences`](Self::cache_sequences) call: resolve and
+    /// dedupe `digests`, skip what is on local disk, and work out where each
+    /// remaining sequence comes from. The returned [`CacheJob`] owns its data,
+    /// so it can [`run`](CacheJob::run) after this store is no longer borrowed.
+    pub fn plan_cache_sequences(&self, digests: &[String]) -> Result<CacheJob> {
+        if !self.sequence_index_loaded {
+            return Err(anyhow!(
+                "cache_sequences needs the sequence index; call load_sequence_index() first"
+            ));
+        }
+        let mut report = CacheReport {
+            requested: digests.len(),
+            ..Default::default()
+        };
+        let mut seen: HashSet<SeqRow> = HashSet::new();
+        let mut rows: Vec<SeqRow> = Vec::new();
+        for d in digests {
+            match self.seq_row(d) {
+                Some(row) => {
+                    if seen.insert(row) {
+                        rows.push(row);
+                    }
+                }
+                None => report.failed.push(CacheFailure {
+                    digest: d.clone(),
+                    reason: "sequence not found in store".to_string(),
+                }),
+            }
+        }
+        report.distinct = rows.len();
+
+        let Some(remote) = self.remote_source.clone() else {
+            report.already_cached = rows.len();
+            return Ok(CacheJob { remote: None, items: Vec::new(), report, quiet: self.quiet });
+        };
+        if self.local_path.is_none() || self.seqdata_path_template.is_none() {
+            return Err(anyhow!(
+                "cache_sequences needs a cache directory for remote store {}",
+                remote
+            ));
+        }
+        if self.remote_layout == Layout::Packed {
+            self.remote_pack_index_bytes()
+                .context("fetching the remote pack index")?;
+        }
+
+        let known_size = |row: SeqRow| -> Option<u64> {
+            match self.mode {
+                StorageMode::Encoded | StorageMode::Raw => {
+                    Some(self.catalog.seq(row).disk_size(&self.mode) as u64)
+                }
+                StorageMode::Zstd => None,
+            }
+        };
+
+        let mut items: Vec<CacheItem> = Vec::new();
+        for row in rows {
+            let sha = self.catalog.seq(row).sha512t24u().to_string();
+            if self.pack_row(&sha, StoreSide::Local)?.is_some() {
+                report.already_cached += 1;
+                continue;
+            }
+            let dest = self
+                .sequence_file_path(&sha)
+                .ok_or_else(|| anyhow!("no cache path for {}", sha))?;
+            let stored_size = known_size(row);
+            // A file of the wrong length (a partial write from before cached
+            // files were published by rename) is not cached; it gets replaced.
+            let on_disk = match fs::metadata(&dest) {
+                Ok(m) => stored_size.is_none_or(|want| m.len() == want),
+                Err(_) => false,
+            };
+            if on_disk {
+                report.already_cached += 1;
+                continue;
+            }
+            let (source, expected_len) = match self.pack_row(&sha, StoreSide::Remote) {
+                Ok(Some(p)) => (
+                    CacheSource::PackSpan { relpath: pack_relpath(&p.pack), offset: p.offset, len: p.len },
+                    Some(p.len),
+                ),
+                Ok(None) => {
+                    let relpath = self.resolve_seq_file_relpath(&sha)?;
+                    let relpath = relpath
+                        .to_str()
+                        .ok_or_else(|| anyhow!("Non-UTF8 sequence path"))?
+                        .to_string();
+                    (CacheSource::File { relpath }, stored_size)
+                }
+                Err(e) => {
+                    report.failed.push(CacheFailure { digest: sha, reason: format!("{e:#}") });
+                    continue;
+                }
+            };
+            let size_hint = expected_len.unwrap_or(self.catalog.seq(row).length() as u64);
+            items.push(CacheItem { digest: sha, dest, source, expected_len, size_hint });
+        }
+        items.sort_by(|a, b| b.size_hint.cmp(&a.size_hint));
+
+        Ok(CacheJob { remote: Some(remote), items, report, quiet: self.quiet })
+    }
+
     /// Drop the given digests from the resident overlay. Subsequent queries for
     /// them fall back to the on-disk partial-read path. Unknown / non-resident
     /// digests are ignored.
@@ -3801,15 +4182,11 @@ impl ReadonlyRefgetStore {
             if persist_to_disk {
                 if let Some(local_path) = local_path {
                     let full_local_path = local_path.join(relative_path);
-
-                    if let Some(parent) = full_local_path.parent() {
-                        create_dir_all(parent)?;
-                    }
-
-                    fs::write(&full_local_path, &data).context(format!(
-                        "Failed to cache file to: {}",
-                        full_local_path.display()
-                    ))?;
+                    // Publish by rename so another process sharing this cache
+                    // never opens a half-written file.
+                    super::atomic::publish_bytes_nosync(&full_local_path, &data).context(
+                        format!("Failed to cache file to: {}", full_local_path.display()),
+                    )?;
                 }
             }
 
@@ -3826,21 +4203,9 @@ impl ReadonlyRefgetStore {
     /// GET one file from a remote store into memory. Writes nothing to disk.
     #[cfg(feature = "http")]
     pub(crate) fn fetch_remote(remote_url: &str, relative_path: &str) -> Result<Vec<u8>> {
-        Self::sanitize_relative_path(relative_path)?;
-        let full_remote_url = if remote_url.ends_with('/') {
-            format!("{}{}", remote_url, relative_path)
-        } else {
-            format!("{}/{}", remote_url, relative_path)
-        };
-
-        let response = ureq::get(&full_remote_url)
-            .call()
-            .map_err(|e| anyhow!("Failed to fetch from remote: {}", e))?;
-
+        let (mut reader, _) = open_remote_file(remote_url, relative_path)?;
         let mut data = Vec::new();
-        response
-            .into_body()
-            .into_reader()
+        reader
             .read_to_end(&mut data)
             .context("Failed to read response body")?;
         Ok(data)
@@ -4581,5 +4946,295 @@ mod remote_partial_read_tests {
             shutdown();
             assert_eq!(std::fs::read_to_string(&out).unwrap(), fasta, "{mode:?}: export");
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // cache_sequences
+    // ---------------------------------------------------------------------
+
+    /// A store-directory server that records every requested path.
+    #[cfg(feature = "filesystem")]
+    fn start_logged_store_server(root: PathBuf) -> (String, Arc<Mutex<Vec<String>>>, impl FnOnce()) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let log2 = Arc::clone(&log);
+        let (url, shutdown) = start_range_server(move |rel| {
+            log2.lock().unwrap().push(rel.to_string());
+            std::fs::read(root.join(rel)).ok()
+        });
+        (url, log, shutdown)
+    }
+
+    /// Requests for sequence bytes (standalone `.seq` files or packs).
+    #[cfg(feature = "filesystem")]
+    fn seq_requests(log: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.ends_with(".seq") || p.starts_with("packs/"))
+            .cloned()
+            .collect()
+    }
+
+    #[cfg(feature = "filesystem")]
+    const CACHE_FASTA_SEQS: [(&str, &str); 3] = [
+        ("chrA", "GGGGCCCCAAAATTTT"),
+        ("chrB", "ACGTTGCAACGTTGCAACGTTGCAACGTTGCAACGTTGCAACGTTGCAACGTTGCAACGTACGTAC"),
+        ("chrN", "NNNNACGTACGTTTGGCCAANNNNACGT"),
+    ];
+
+    /// Build a store of `CACHE_FASTA_SEQS` at `dir`; returns each sequence's
+    /// (sha512t24u, md5, bases).
+    #[cfg(feature = "filesystem")]
+    fn build_cache_test_store(
+        work: &Path,
+        dir: &Path,
+        packed: bool,
+        mode: StorageMode,
+    ) -> Vec<(String, String, &'static str)> {
+        use crate::store::RefgetStore;
+        let fa = work.join("in.fa");
+        let fasta: String = CACHE_FASTA_SEQS
+            .iter()
+            .map(|(n, b)| format!(">{n}\n{b}\n"))
+            .collect();
+        std::fs::write(&fa, fasta).unwrap();
+        let mut s = if packed {
+            RefgetStore::on_disk_packed(dir).unwrap()
+        } else {
+            RefgetStore::on_disk(dir).unwrap()
+        };
+        s.set_quiet(true);
+        s.set_encoding_mode(mode).unwrap();
+        s.add_sequence_collection_from_fasta(&fa, FastaImportOptions::new().jobs(1))
+            .unwrap();
+        CACHE_FASTA_SEQS
+            .iter()
+            .map(|(n, b)| {
+                let m = digest_sequence(n, b.as_bytes()).metadata().clone();
+                (m.sha512t24u, m.md5, *b)
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "filesystem")]
+    fn open_cache_store(cache: &Path, url: &str) -> crate::store::RefgetStore {
+        let mut store = crate::store::RefgetStore::open_remote(cache, url).unwrap();
+        store.set_quiet(true);
+        store
+    }
+
+    /// Every sequence fetched into the cache once, in any digest form; a
+    /// second call and a second store on the same cache make no sequence
+    /// requests.
+    #[cfg(feature = "filesystem")]
+    #[test]
+    fn cache_sequences_standalone_remote() {
+        let work = tempfile::tempdir().unwrap();
+        let served = work.path().join("served");
+        let seqs = build_cache_test_store(work.path(), &served, false, StorageMode::Encoded);
+        let (url, log, shutdown) = start_logged_store_server(served.clone());
+        let cache = work.path().join("cache");
+
+        let mut store = open_cache_store(&cache, &url);
+        let digests = vec![
+            seqs[0].0.clone(),
+            format!("SQ.{}", seqs[1].0),
+            seqs[2].1.clone(), // md5
+            seqs[0].0.clone(), // duplicate
+            "SQ.notarealdigestnotarealdigest00".to_string(),
+        ];
+        let report = store.cache_sequences(&digests, 3).unwrap();
+        assert_eq!(report.requested, 5);
+        assert_eq!(report.distinct, 3);
+        assert_eq!(report.already_cached, 0);
+        assert_eq!(report.cached, 3);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].digest, digests[4]);
+
+        let reqs = seq_requests(&log);
+        assert_eq!(reqs.len(), 3, "each .seq fetched exactly once: {reqs:?}");
+        let mut total = 0u64;
+        for (sha, _, _) in &seqs {
+            let local = store.sequence_file_path(sha).unwrap();
+            let rel = local.strip_prefix(&cache).unwrap();
+            let want = std::fs::read(served.join(rel)).unwrap();
+            assert_eq!(std::fs::read(&local).unwrap(), want, "cached bytes for {sha}");
+            assert!(reqs.iter().any(|r| Path::new(r) == rel));
+            total += want.len() as u64;
+        }
+        assert_eq!(report.cached_bytes, total);
+
+        let again = store.cache_sequences(&digests[..4], 3).unwrap();
+        assert_eq!((again.already_cached, again.cached), (3, 0));
+        assert!(again.is_ok());
+        assert_eq!(seq_requests(&log).len(), 3, "second call must not refetch");
+
+        // A fresh store on the same cache reads everything locally.
+        let mut reader = open_cache_store(&cache, &url);
+        reader.load_sequence_index().unwrap();
+        let (b_sha, _, b_bases) = &seqs[1];
+        assert_eq!(reader.get_substring(b_sha, 3, 20).unwrap(), b_bases[3..20]);
+        let bulk: Vec<(usize, usize)> = (0..REMOTE_BULK_FETCH_THRESHOLD).map(|i| (i, i + 2)).collect();
+        let got = reader.get_substrings(b_sha, &bulk).unwrap();
+        for (g, &(s, e)) in got.iter().zip(&bulk) {
+            assert_eq!(g, &b_bases[s..e]);
+        }
+        let (n_sha, _, n_bases) = &seqs[2];
+        reader.load_sequence(n_sha).unwrap();
+        assert_eq!(reader.get_substring(n_sha, 0, n_bases.len()).unwrap(), *n_bases);
+        shutdown();
+        assert_eq!(seq_requests(&log).len(), 3, "later readers must not fetch sequences");
+    }
+
+    /// A packed remote is cached as standalone `.seq` files holding each
+    /// record's span of the pack, in every storage mode.
+    #[cfg(feature = "filesystem")]
+    #[test]
+    fn cache_sequences_packed_remote() {
+        for mode in [StorageMode::Encoded, StorageMode::Raw, StorageMode::Zstd] {
+            let work = tempfile::tempdir().unwrap();
+            let served = work.path().join("served");
+            let seqs = build_cache_test_store(work.path(), &served, true, mode);
+            let rows = super::super::packidx::read_pack_idx_rows(
+                &std::fs::read(served.join("sequences.pack.idx")).unwrap(),
+            )
+            .unwrap();
+            let (url, log, shutdown) = start_logged_store_server(served.clone());
+            let cache = work.path().join("cache");
+
+            let mut store = open_cache_store(&cache, &url);
+            let digests: Vec<String> = seqs.iter().map(|s| s.0.clone()).collect();
+            let report = store.cache_sequences(&digests, 2).unwrap();
+            assert_eq!((report.distinct, report.cached), (3, 3), "{mode:?}");
+            assert!(report.is_ok(), "{mode:?}: {:?}", report.failed);
+            for (sha, _, _) in &seqs {
+                let row = &rows[sha];
+                let pack = std::fs::read(served.join(pack_relpath(&row.pack))).unwrap();
+                let span = &pack[row.offset as usize..(row.offset + row.len) as usize];
+                let local = std::fs::read(store.sequence_file_path(sha).unwrap()).unwrap();
+                assert_eq!(local, span, "{mode:?}: cached bytes for {sha}");
+            }
+            let n_reqs = seq_requests(&log).len();
+            assert_eq!(n_reqs, 3, "{mode:?}: one pack range per sequence");
+
+            let mut reader = open_cache_store(&cache, &url);
+            reader.load_sequence_index().unwrap();
+            for (sha, _, bases) in &seqs {
+                if mode != StorageMode::Zstd {
+                    assert_eq!(reader.get_substring(sha, 1, bases.len()).unwrap(), bases[1..]);
+                }
+                reader.load_sequence(sha).unwrap();
+                assert_eq!(reader.get_substring(sha, 0, bases.len()).unwrap(), *bases);
+            }
+            shutdown();
+            assert_eq!(seq_requests(&log).len(), n_reqs, "{mode:?}: no pack reads after caching");
+        }
+    }
+
+    /// No `.rgstore.tmp.*` files left in `dir`.
+    #[cfg(feature = "filesystem")]
+    fn no_temp_files(dir: &Path) -> bool {
+        match std::fs::read_dir(dir) {
+            Ok(rd) => !rd
+                .filter_map(|e| e.ok())
+                .any(|e| e.file_name().to_string_lossy().starts_with(".rgstore.tmp.")),
+            Err(_) => true,
+        }
+    }
+
+    /// A missing remote file and a short pack span are reported per digest,
+    /// the rest are cached, and a failed download publishes nothing.
+    #[cfg(feature = "filesystem")]
+    #[test]
+    fn cache_sequences_failures_are_reported() {
+        // (a) standalone remote with one .seq removed.
+        let work = tempfile::tempdir().unwrap();
+        let served = work.path().join("served");
+        let seqs = build_cache_test_store(work.path(), &served, false, StorageMode::Encoded);
+        let digests: Vec<String> = seqs.iter().map(|s| s.0.clone()).collect();
+        let rel = ReadonlyRefgetStore::expand_template(&seqs[1].0, DEFAULT_SEQDATA_PATH_TEMPLATE);
+        std::fs::remove_file(served.join(&rel)).unwrap();
+        let (url, _log, shutdown) = start_logged_store_server(served.clone());
+        let mut store = open_cache_store(&work.path().join("cache"), &url);
+        let report = store.cache_sequences(&digests, 2).unwrap();
+        shutdown();
+        assert_eq!(report.cached, 2);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].digest, seqs[1].0);
+        let dest = store.sequence_file_path(&seqs[1].0).unwrap();
+        assert!(!dest.exists());
+
+        // (b) packed remote whose pack is truncated inside the second record:
+        // the second and third records come back short.
+        let work = tempfile::tempdir().unwrap();
+        let served = work.path().join("served");
+        let seqs = build_cache_test_store(work.path(), &served, true, StorageMode::Encoded);
+        let digests: Vec<String> = seqs.iter().map(|s| s.0.clone()).collect();
+        let rows = super::super::packidx::read_pack_idx_rows(
+            &std::fs::read(served.join("sequences.pack.idx")).unwrap(),
+        )
+        .unwrap();
+        let mut by_offset: Vec<&String> = digests.iter().collect();
+        by_offset.sort_by_key(|d| rows[*d].offset);
+        let (first, second) = (by_offset[0], by_offset[1]);
+        let row = &rows[second];
+        let pack_path = served.join(pack_relpath(&row.pack));
+        let pack = std::fs::read(&pack_path).unwrap();
+        std::fs::write(&pack_path, &pack[..(row.offset + row.len / 2) as usize]).unwrap();
+
+        let (url, _log, shutdown) = start_logged_store_server(served.clone());
+        let mut store = open_cache_store(&work.path().join("cache"), &url);
+        let report = store.cache_sequences(&digests, 3).unwrap();
+        shutdown();
+        assert_eq!(report.cached, 1);
+        assert_eq!(report.failed.len(), 2);
+        assert!(!report.failed.iter().any(|f| &f.digest == first));
+        assert!(report.failed.iter().any(|f| &f.digest == second));
+        for d in &digests {
+            let dest = store.sequence_file_path(d).unwrap();
+            assert_eq!(dest.exists(), d == first, "only the intact record is published");
+            assert!(no_temp_files(dest.parent().unwrap()), "temp file left for {d}");
+        }
+    }
+
+    /// On a store with no remote, every known digest is already local.
+    #[cfg(feature = "filesystem")]
+    #[test]
+    fn cache_sequences_local_store_is_noop() {
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path().join("store");
+        let seqs = build_cache_test_store(work.path(), &dir, false, StorageMode::Encoded);
+        let mut store = crate::store::RefgetStore::open_local(&dir).unwrap();
+        store.set_quiet(true);
+        let mut digests: Vec<String> = seqs.iter().map(|s| s.0.clone()).collect();
+        digests.push("SQ.notarealdigestnotarealdigest00".to_string());
+        let report = store.cache_sequences(&digests, 0).unwrap();
+        assert_eq!(report.distinct, 3);
+        assert_eq!(report.already_cached, 3);
+        assert_eq!(report.cached, 0);
+        assert_eq!(report.failed.len(), 1);
+    }
+
+    /// A cached file of the wrong length is replaced with the served bytes.
+    #[cfg(feature = "filesystem")]
+    #[test]
+    fn cache_sequences_replaces_wrong_length_file() {
+        let work = tempfile::tempdir().unwrap();
+        let served = work.path().join("served");
+        let seqs = build_cache_test_store(work.path(), &served, false, StorageMode::Encoded);
+        let (url, _log, shutdown) = start_logged_store_server(served.clone());
+        let cache = work.path().join("cache");
+        let mut store = open_cache_store(&cache, &url);
+        store.load_sequence_index().unwrap();
+        let sha = &seqs[1].0;
+        let dest = store.sequence_file_path(sha).unwrap();
+        let want = std::fs::read(served.join(dest.strip_prefix(&cache).unwrap())).unwrap();
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, &want[..want.len() / 2]).unwrap();
+
+        let report = store.cache_sequences(&[sha.clone()], 1).unwrap();
+        shutdown();
+        assert_eq!((report.already_cached, report.cached), (0, 1));
+        assert_eq!(std::fs::read(&dest).unwrap(), want);
     }
 }

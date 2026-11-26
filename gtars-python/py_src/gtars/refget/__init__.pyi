@@ -201,6 +201,32 @@ class ImportReport:
     def __repr__(self) -> str: ...
     def __len__(self) -> int: ...
 
+
+class CacheReport:
+    """Result of :meth:`RefgetStore.cache_sequences`.
+
+    Attributes:
+        requested: Digests asked for, duplicates and unknown ones included.
+        distinct: Distinct sequences they resolved to.
+        already_cached: Of those, already on local disk before the call.
+        cached: Of those, downloaded by this call.
+        cached_bytes: Bytes written by this call.
+        failed: ``(digest, reason)`` for each digest that was not found or not
+            downloaded, sorted by digest.
+    """
+
+    requested: int
+    distinct: int
+    already_cached: int
+    cached: int
+    cached_bytes: int
+    failed: List[tuple[str, str]]
+
+    def is_ok(self) -> bool:
+        """True when every requested digest is now on local disk."""
+        ...
+    def __repr__(self) -> str: ...
+
 class VerifyFailure:
     """One sequence that failed :meth:`RefgetStore.verify` /
     :meth:`ReadonlyRefgetStore.verify`.
@@ -1617,6 +1643,42 @@ class RefgetStore:
         """Load FHR metadata from a JSON file and attach it to a collection."""
         ...
 
+    def cache_sequences(self, digests: List[str], jobs: int = 0) -> CacheReport:
+        """Download sequences from the remote into the local cache directory,
+        in parallel, without loading them into memory.
+
+        Run this once before starting workers that read these sequences: after
+        it returns, their reads make no remote requests. Duplicates are
+        collapsed, sequences already cached are skipped, and the largest
+        downloads start first. Works with standalone and packed remotes.
+
+        Unknown digests and failed downloads are listed in ``failed``, not
+        raised. On a store with no remote this does nothing and counts every
+        known digest as ``already_cached``. Byte counts are checked; digests
+        are not (use :meth:`verify`). Safe to run in several processes on one
+        cache: files are published by rename, so no reader sees a partial
+        file. The download runs without the GIL and without holding the store, so other threads can keep using it.
+
+        Args:
+            digests: Sequence digests: SHA-512/24u (with or without "SQ."
+                prefix) or MD5.
+            jobs: Parallel downloads. 0 (default) = auto (8).
+
+        Returns:
+            CacheReport: Counts plus ``(digest, reason)`` for each failure.
+
+        Raises:
+            IOError: If the sequence index cannot be loaded or a remote store
+                has no cache directory.
+
+        Example::
+
+            report = store.cache_sequences(digests, jobs=16)
+            for digest, reason in report.failed:
+                print(digest, reason)
+        """
+        ...
+
     def verify(
         self,
         digests: Optional[List[str]] = None,
@@ -1981,6 +2043,42 @@ class ReadonlyRefgetStore:
 
     def list_fhr_metadata(self) -> list[str]:
         """List all collection digests that have FHR metadata."""
+        ...
+
+    def cache_sequences(self, digests: List[str], jobs: int = 0) -> CacheReport:
+        """Download sequences from the remote into the local cache directory,
+        in parallel, without loading them into memory.
+
+        Run this once before starting workers that read these sequences: after
+        it returns, their reads make no remote requests. Duplicates are
+        collapsed, sequences already cached are skipped, and the largest
+        downloads start first. Works with standalone and packed remotes.
+
+        Unknown digests and failed downloads are listed in ``failed``, not
+        raised. On a store with no remote this does nothing and counts every
+        known digest as ``already_cached``. Byte counts are checked; digests
+        are not (use :meth:`verify`). Safe to run in several processes on one
+        cache: files are published by rename, so no reader sees a partial
+        file. The download runs without the GIL.
+
+        Args:
+            digests: Sequence digests: SHA-512/24u (with or without "SQ."
+                prefix) or MD5.
+            jobs: Parallel downloads. 0 (default) = auto (8).
+
+        Returns:
+            CacheReport: Counts plus ``(digest, reason)`` for each failure.
+
+        Raises:
+            IOError: If the sequence index cannot be loaded or a remote store
+                has no cache directory.
+
+        Example::
+
+            report = store.cache_sequences(digests, jobs=16)
+            for digest, reason in report.failed:
+                print(digest, reason)
+        """
         ...
 
     def verify(

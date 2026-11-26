@@ -17,7 +17,7 @@ use gtars_refget::digest::{
 };
 use gtars_refget::digest::{md5, sha512t24u, strip_sq_prefix, AlphabetType};
 use gtars_refget::fasta::FaiRecord;
-use gtars_refget::store::{CompactOptions, ExportOptions, ExportSelection, ExportSummary, FastaImportOptions, ImportReport, LabelError, LabelTemplate, Layout, Molecule, ReadonlyRefgetStore, RefgetStore, StorageMode, SyncStrategy, VerifyFailure, VerifyOptions, VerifyReport};
+use gtars_refget::store::{CacheReport, CompactOptions, ExportOptions, ExportSelection, ExportSummary, FastaImportOptions, ImportReport, LabelError, LabelTemplate, Layout, Molecule, ReadonlyRefgetStore, RefgetStore, StorageMode, SyncStrategy, VerifyFailure, VerifyOptions, VerifyReport};
 use gtars_refget::{expand_fasta_inputs, FastaInputs};
 // use gtars::refget::store::RetrievedSequence; // This is the Rust-native struct
 
@@ -462,6 +462,66 @@ impl From<ImportReport> for PyImportReport {
             n_sequences_written: value.n_sequences_written,
             n_sequences_deduped: value.n_sequences_deduped,
             n_collections_new: value.n_collections_new,
+        }
+    }
+}
+
+/// Result of `RefgetStore.cache_sequences()`.
+///
+/// Attributes:
+///     requested (int): Digests asked for, duplicates and unknown ones included.
+///     distinct (int): Distinct sequences they resolved to.
+///     already_cached (int): Of those, already on local disk before the call.
+///     cached (int): Of those, downloaded by this call.
+///     cached_bytes (int): Bytes written by this call.
+///     failed (list[tuple[str, str]]): (digest, reason) for each digest that
+///         was not found or not downloaded, sorted by digest.
+#[pyclass(name = "CacheReport", module = "gtars.refget")]
+#[derive(Clone)]
+pub struct PyCacheReport {
+    #[pyo3(get)]
+    pub requested: usize,
+    #[pyo3(get)]
+    pub distinct: usize,
+    #[pyo3(get)]
+    pub already_cached: usize,
+    #[pyo3(get)]
+    pub cached: usize,
+    #[pyo3(get)]
+    pub cached_bytes: u64,
+    #[pyo3(get)]
+    pub failed: Vec<(String, String)>,
+}
+
+#[pymethods]
+impl PyCacheReport {
+    fn __repr__(&self) -> String {
+        format!(
+            "CacheReport(requested={}, distinct={}, already_cached={}, cached={}, cached_bytes={}, failed={})",
+            self.requested,
+            self.distinct,
+            self.already_cached,
+            self.cached,
+            self.cached_bytes,
+            self.failed.len()
+        )
+    }
+
+    /// True when every requested digest is now on local disk.
+    fn is_ok(&self) -> bool {
+        self.failed.is_empty()
+    }
+}
+
+impl From<CacheReport> for PyCacheReport {
+    fn from(r: CacheReport) -> Self {
+        PyCacheReport {
+            requested: r.requested,
+            distinct: r.distinct,
+            already_cached: r.already_cached,
+            cached: r.cached,
+            cached_bytes: r.cached_bytes,
+            failed: r.failed.into_iter().map(|f| (f.digest, f.reason)).collect(),
         }
     }
 }
@@ -2334,6 +2394,48 @@ impl PyRefgetStore {
         })
     }
 
+    /// Download sequences from the remote into the local cache directory, in
+    /// parallel, without loading them into memory.
+    ///
+    /// Run this once before starting workers that read these sequences: after
+    /// it returns, their reads make no remote requests. Duplicates are
+    /// collapsed, sequences already cached are skipped, and the largest
+    /// downloads start first. Works with standalone and packed remotes.
+    ///
+    /// Unknown digests and failed downloads are listed in the report's
+    /// `failed`, not raised. On a store with no remote this does nothing and
+    /// counts every known digest as `already_cached`. Byte counts are checked;
+    /// digests are not (use `verify()`). Safe to run in several processes on
+    /// one cache: files are published by rename, so no reader sees a partial
+    /// file.
+    ///
+    /// Args:
+    ///     digests: Sequence digests: SHA-512/24u (with or without "SQ."
+    ///         prefix) or MD5.
+    ///     jobs: Parallel downloads. 0 (default) = auto (8).
+    ///
+    /// Returns:
+    ///     CacheReport: Counts plus (digest, reason) for each failure.
+    ///
+    /// Raises:
+    ///     IOError: If the sequence index cannot be loaded or a remote store
+    ///         has no cache directory.
+    #[pyo3(signature = (digests, jobs = 0))]
+    fn cache_sequences(
+        &self,
+        py: Python<'_>,
+        digests: Vec<String>,
+        jobs: usize,
+    ) -> PyResult<PyCacheReport> {
+        // Plan under the store mutex, then download with it released, so
+        // other threads can keep using this store meanwhile.
+        let job = self
+            .with_store(py, |s| s.plan_cache_sequences(&digests))
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("{e:#}")))?;
+        let report = py.detach(|| job.run(jobs));
+        Ok(report.into())
+    }
+
     /// Load a single sequence's byte data by digest (Stub -> Full).
     ///
     /// After this, get_substring() works for this specific digest.
@@ -4189,6 +4291,45 @@ impl PyReadonlyRefgetStore {
         self.store.sequence_digests().count()
     }
 
+    /// Download sequences from the remote into the local cache directory, in
+    /// parallel, without loading them into memory.
+    ///
+    /// Run this once before starting workers that read these sequences: after
+    /// it returns, their reads make no remote requests. Duplicates are
+    /// collapsed, sequences already cached are skipped, and the largest
+    /// downloads start first. Works with standalone and packed remotes.
+    ///
+    /// Unknown digests and failed downloads are listed in the report's
+    /// `failed`, not raised. On a store with no remote this does nothing and
+    /// counts every known digest as `already_cached`. Byte counts are checked;
+    /// digests are not (use `verify()`). Safe to run in several processes on
+    /// one cache: files are published by rename, so no reader sees a partial
+    /// file.
+    ///
+    /// Args:
+    ///     digests: Sequence digests: SHA-512/24u (with or without "SQ."
+    ///         prefix) or MD5.
+    ///     jobs: Parallel downloads. 0 (default) = auto (8).
+    ///
+    /// Returns:
+    ///     CacheReport: Counts plus (digest, reason) for each failure.
+    ///
+    /// Raises:
+    ///     IOError: If the sequence index cannot be loaded or a remote store
+    ///         has no cache directory.
+    #[pyo3(signature = (digests, jobs = 0))]
+    fn cache_sequences(
+        &self,
+        py: Python<'_>,
+        digests: Vec<String>,
+        jobs: usize,
+    ) -> PyResult<PyCacheReport> {
+        let report = py
+            .detach(|| self.store.cache_sequences(&digests, jobs))
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("{e:#}")))?;
+        Ok(report.into())
+    }
+
     /// Verify sequences against their stored digests.
     ///
     /// See `RefgetStore.verify()` for what this checks. This requires no
@@ -4318,6 +4459,7 @@ pub fn refget(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySeqColDigestLvl1>()?;
     m.add_class::<PySequenceCollectionMetadata>()?;
     m.add_class::<PyImportReport>()?;
+    m.add_class::<PyCacheReport>()?;
     m.add_class::<PyVerifyFailure>()?;
     m.add_class::<PyVerifyReport>()?;
     m.add_class::<PySequenceCollection>()?;

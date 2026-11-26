@@ -6,6 +6,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### RefgetStore (`gtars-refget`)
+- Add `cache_sequences(digests, jobs)` to download sequences from a remote store into the local cache in parallel without loading them into memory; works with standalone and packed remotes
+- Publish cached files fetched from a remote by rename, so another process never reads a partial file
+
+### Python bindings (`gtars` PyPI package)
+- Add `RefgetStore.cache_sequences` and `ReadonlyRefgetStore.cache_sequences`, returning a `CacheReport`
+
+### CLI (`gtars-cli`)
+- Add `gtars refget cache` to prefetch a remote store's sequences into a local cache directory
+
 ## [0.12.0] -- 2026-11-20
 
 Component versions: `gtars-refget` 0.12.0, `gtars` Python package 0.12.0, `gtars-wasm` 0.10.0, `gtars-cli` 0.11.0, `gtars` crate 0.11.0, `gtars-uniwig` 0.10.0, `gtars-vrs` 0.7.3, `gtars-core` 0.5.8, R `gtars` 0.11.0.
