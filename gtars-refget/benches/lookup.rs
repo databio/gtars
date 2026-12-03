@@ -43,7 +43,7 @@ fn create_test_store(count: usize) -> tempfile::TempDir {
 fn bench_lookup(c: &mut Criterion) {
     let dir = create_test_store(100_000);
     let path = dir.path().join("bench.reftx");
-    let store = TxStore::open(&path).unwrap().into_readonly_lazy();
+    let store = TxStore::open(&path).unwrap().into_readonly();
 
     c.bench_function("lookup_single_cold", |b| {
         b.iter(|| black_box(store.lookup("NM_050000.1")))

@@ -368,6 +368,27 @@ fn case_identity_noop() {
     assert_eq!(id, expected);
 }
 
+#[test]
+fn reverse_strand_from_unloaded_disk_store() {
+    // The reverse-strand cases above, with bases read from the `.seq` file of
+    // an on-disk store that never loads chrR. Ids must match the loaded store.
+    let (mut mem, provider, coll, temp) = build_store_and_provider();
+    let store_dir = temp.path().join("store");
+    let mut disk = RefgetStore::on_disk(&store_dir).unwrap();
+    disk.add_sequence_collection_from_fasta(temp.path().join("fix.fa"), FastaImportOptions::new())
+        .unwrap();
+    drop(disk);
+    let mut disk = RefgetStore::open_local(&store_dir).unwrap();
+    let raw = raw_digest(&mut mem, CHR_R_NAME, &coll);
+    for edit in ["c.1G>A", "c.1_2delinsAT", "c.1_2insGCG", "c.1_3del"] {
+        let hgvs = format!("{TX_REV}:{edit}");
+        let want = hgvs_str_to_vrs_id(&hgvs, &provider, &mut mem, &coll).unwrap();
+        let got = hgvs_str_to_vrs_id(&hgvs, &provider, &mut disk, &coll).unwrap();
+        assert_eq!(got.value, want.value, "{hgvs}");
+    }
+    assert!(!disk.is_sequence_loaded(&raw));
+}
+
 // ── Negative tests ──────────────────────────────────────────────────────
 
 #[test]

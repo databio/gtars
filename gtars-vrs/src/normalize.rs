@@ -8,6 +8,8 @@
 //! 2-bit-encoded buffer that decodes bases on the fly ([`EncodedSeq`]), without the
 //! algorithm knowing the difference.
 
+use std::cell::RefCell;
+
 use gtars_refget::digest::alphabet::lookup_alphabet;
 use gtars_refget::store::ReadonlyRefgetStore;
 
@@ -163,6 +165,128 @@ pub fn ref_view_for<'a>(
     } else {
         RefView::Encoded(EncodedSeq { bytes, length, bits_per_symbol: bps, decoding_array: alphabet.decoding_array })
     })
+}
+
+/// Bases [`StoreRefSeq`] fetches on each side of a base it does not hold.
+const STORE_REFSEQ_HALF_WINDOW: usize = 2048;
+
+/// Reference view that fetches decoded bases from the store on demand
+/// (local positioned read or remote range request) and keeps one small window.
+///
+/// Reads go through [`ReadonlyRefgetStore::get_substring_bytes`], so nothing is
+/// loaded into the store and nothing stays behind after the view is dropped. If
+/// a caller has already loaded the sequence (or made it resident), the store
+/// serves the bases from memory instead.
+///
+/// [`RefSeq`] methods cannot return errors, so a failed fetch is recorded and
+/// the missing bases read as `N`. Callers must check [`take_error`](Self::take_error)
+/// after using the view and discard the result if it returns an error.
+pub struct StoreRefSeq<'a> {
+    store: &'a ReadonlyRefgetStore,
+    digest: String,
+    length: usize,
+    /// (start, decoded bases) of the last window fetched by `base_at`.
+    window: RefCell<(usize, Vec<u8>)>,
+    error: RefCell<Option<anyhow::Error>>,
+}
+
+impl<'a> StoreRefSeq<'a> {
+    /// Build a view over the sequence `raw_digest`. Reads no bases.
+    pub fn new(store: &'a ReadonlyRefgetStore, raw_digest: &str) -> Result<Self, RefViewError> {
+        let length = store
+            .sequence_view(raw_digest)
+            .ok_or(RefViewError::NotFound)?
+            .length();
+        Ok(Self {
+            store,
+            digest: raw_digest.to_string(),
+            length,
+            window: RefCell::new((0, Vec::new())),
+            error: RefCell::new(None),
+        })
+    }
+
+    /// The first fetch error since the last call, if any. When this returns
+    /// `Some`, bases read through the view may be wrong (`N`).
+    pub fn take_error(&self) -> Option<anyhow::Error> {
+        self.error.borrow_mut().take()
+    }
+
+    /// Fetch decoded bases `[start, end)`, recording any failure (including a
+    /// short read) and returning `None` in that case.
+    fn fetch(&self, start: usize, end: usize) -> Option<Vec<u8>> {
+        let result = self
+            .store
+            .get_substring_bytes(&self.digest, start, end)
+            .and_then(|bytes| {
+                if bytes.len() == end - start {
+                    Ok(bytes)
+                } else {
+                    Err(anyhow::anyhow!(
+                        "read {} bases of {} for {}:{}-{}",
+                        bytes.len(),
+                        end - start,
+                        self.digest,
+                        start,
+                        end
+                    ))
+                }
+            });
+        match result {
+            Ok(bytes) => Some(bytes),
+            Err(e) => {
+                let mut slot = self.error.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(e);
+                }
+                None
+            }
+        }
+    }
+}
+
+impl RefSeq for StoreRefSeq<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.length
+    }
+
+    fn base_at(&self, i: usize) -> u8 {
+        {
+            let (start, bases) = &*self.window.borrow();
+            if i >= *start && i - *start < bases.len() {
+                return bases[i - *start];
+            }
+        }
+        // Rolling walks neighboring bases, so fetch a window around `i`.
+        let start = i.saturating_sub(STORE_REFSEQ_HALF_WINDOW);
+        let end = i.saturating_add(STORE_REFSEQ_HALF_WINDOW).min(self.length);
+        match self.fetch(start, end) {
+            Some(bases) => {
+                let b = bases[i - start];
+                *self.window.borrow_mut() = (start, bases);
+                b
+            }
+            None => b'N',
+        }
+    }
+
+    fn extend_range(&self, start: usize, end: usize, out: &mut Vec<u8>) {
+        if start >= end {
+            return;
+        }
+        {
+            let (w_start, bases) = &*self.window.borrow();
+            if start >= *w_start && end - *w_start <= bases.len() {
+                out.extend_from_slice(&bases[start - *w_start..end - *w_start]);
+                return;
+            }
+        }
+        match self.fetch(start, end) {
+            Some(bases) => out.extend_from_slice(&bases),
+            None => out.resize(out.len() + (end - start), b'N'),
+        }
+    }
 }
 
 /// Result of normalizing an allele against a reference sequence.
@@ -578,6 +702,43 @@ mod tests {
             matches!(result, Err(NormalizeError::RefMismatch { .. })),
             "expected RefMismatch for indel, got {result:?}"
         );
+    }
+
+    /// Deletions in homopolymer runs roll across several 4096-base windows to
+    /// base 0 and to the last base, and must match normalizing the whole
+    /// sequence, on Raw and Encoded on-disk stores that never load it.
+    #[cfg(feature = "filesystem")]
+    #[test]
+    fn store_ref_seq_rolls_to_sequence_ends() {
+        use gtars_refget::store::{FastaImportOptions, RefgetStore, StorageMode};
+
+        // A 6 kb A-run, 8 kb of mixed bases (C first, G last), a 6 kb T-run.
+        let mid: String = (0..8_000).map(|i| ["C", "GT", "A", "G"][i % 4]).collect();
+        let bases = format!("{}C{mid}G{}", "A".repeat(6_000), "T".repeat(6_000));
+        for mode in [StorageMode::Raw, StorageMode::Encoded] {
+            let dir = tempfile::tempdir().unwrap();
+            let fasta = dir.path().join("t.fa");
+            std::fs::write(&fasta, format!(">chrL\n{bases}\n")).unwrap();
+            let store_dir = dir.path().join("store");
+            let mut store = RefgetStore::on_disk(&store_dir).unwrap();
+            store.set_encoding_mode(mode).unwrap();
+            let (meta, _) = store
+                .add_sequence_collection_from_fasta(&fasta, FastaImportOptions::new())
+                .unwrap();
+            let coll = store.get_collection(&meta.digest).unwrap();
+            let digest = coll.sequences[0].metadata().sha512t24u.clone();
+            drop(store);
+
+            let on_disk = RefgetStore::open_local(&store_dir).unwrap();
+            let seq = StoreRefSeq::new(&on_disk, &digest).unwrap();
+            for (start, r) in [(3_000, b"A"), (bases.len() as u64 - 3_000, b"T")] {
+                let want = normalize(bases.as_bytes(), start, r, b"").unwrap();
+                assert!(want.start == 0 || want.end == bases.len() as u64, "{want:?}");
+                assert_eq!(normalize_ref(&seq, start, r, b"").unwrap(), want, "{mode:?}");
+            }
+            assert!(seq.take_error().is_none());
+            assert!(!on_disk.is_sequence_loaded(&digest));
+        }
     }
 
     #[test]

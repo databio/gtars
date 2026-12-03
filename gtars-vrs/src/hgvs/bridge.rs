@@ -45,9 +45,7 @@ use crate::digest::DigestWriter;
 use crate::hgvs::ast::{Datum, Edit, HgvsVariant, LocationRange, Position, ReferenceType};
 use crate::hgvs::parser::parse;
 use crate::models::{Allele, AlleleState, SequenceLocation, SequenceReference};
-use crate::normalize::{
-    NormalizeError, RefSeq, RefView, normalize_ref, ref_view_for as ref_view_for_inner,
-};
+use crate::normalize::{NormalizeError, RefSeq, StoreRefSeq, normalize_ref};
 use crate::provider::{ProviderError, TranscriptProvider};
 
 /// Errors raised by the HGVS-to-VRS bridge.
@@ -121,23 +119,47 @@ pub struct Bridged<T> {
 
 // ── Public API ──────────────────────────────────────────────────────────
 
-/// Build a [`RefView`] over a sequence's resident bytes, decoding on the fly
-/// (thin wrapper around [`crate::normalize::ref_view_for`] that maps any failure
-/// to [`BridgeError::UnknownChrom`] with the chromosome name for context).
-fn ref_view_for<'a>(
+/// Build a [`StoreRefSeq`] that reads the sequence's bases from the store on
+/// demand (thin wrapper around [`StoreRefSeq::new`] that maps an unknown
+/// digest to [`BridgeError::UnknownChrom`] with the chromosome name for
+/// context).
+fn store_ref_seq<'a>(
     store: &'a ReadonlyRefgetStore,
     raw_digest: &str,
     chrom_name: &str,
-) -> Result<RefView<'a>, BridgeError> {
-    ref_view_for_inner(store, raw_digest)
+) -> Result<StoreRefSeq<'a>, BridgeError> {
+    StoreRefSeq::new(store, raw_digest)
         .map_err(|_| BridgeError::UnknownChrom(chrom_name.to_string()))
+}
+
+/// Return `result` of a step that read bases through `seq`, unless a fetch
+/// failed during it: then the step may have seen `N`s, so return the fetch
+/// error as [`BridgeError::Refget`] instead.
+fn checked<T>(seq: &StoreRefSeq<'_>, result: Result<T, BridgeError>) -> Result<T, BridgeError> {
+    match seq.take_error() {
+        Some(e) => Err(BridgeError::Refget(e)),
+        None => result,
+    }
+}
+
+/// Make sure the store can resolve `raw_digest` before bases are read. A
+/// remote store defers its sequence index until first use; a local store has
+/// it already, so this is a no-op there.
+#[cfg(feature = "filesystem")]
+fn ensure_sequence_known(refget: &mut RefgetStore, raw_digest: &str) -> Result<(), BridgeError> {
+    if refget.sequence_view(raw_digest).is_none() {
+        refget.load_sequence_index().map_err(BridgeError::Refget)?;
+    }
+    Ok(())
 }
 
 /// Convert a parsed HGVS variant into a (non-normalized) VRS [`Allele`].
 ///
-/// Resolves transcript coordinates via `provider` and reads reference bases
-/// directly from the encoded store (decoding on the fly). The returned Allele is
-/// in genomic orientation, suitable for normalization and digesting.
+/// Resolves transcript coordinates via `provider` and reads only the reference
+/// bases it needs from the store (a positioned read of the local `.seq`, or a
+/// range request for a remote store). The chromosome is never loaded. The
+/// returned Allele is in genomic orientation, suitable for normalization and
+/// digesting.
 #[cfg(feature = "filesystem")]
 pub fn hgvs_to_allele(
     variant: &HgvsVariant<'_>,
@@ -152,17 +174,18 @@ pub fn hgvs_to_allele(
         .get(&chrom_name)
         .ok_or_else(|| BridgeError::UnknownChrom(chrom_name.clone()))?
         .clone();
-    crate::vcf::ensure_resident(refget, &raw_digest).map_err(BridgeError::Refget)?;
-    let seq = ref_view_for(refget, &raw_digest, &chrom_name)?;
+    ensure_sequence_known(refget, &raw_digest)?;
+    let seq = store_ref_seq(refget, &raw_digest, &chrom_name)?;
     let mut warnings = Vec::new();
-    let parts = build_allele_parts(variant, provider, &chrom_name, &raw_digest, &seq, &mut warnings)?;
+    let parts = checked(&seq, build_allele_parts(variant, provider, &chrom_name, &raw_digest, &seq, &mut warnings))?;
     Ok(Bridged { value: parts.allele, warnings })
 }
 
 /// Parse + bridge + normalize + digest in one call.
 ///
 /// Returns the canonical `ga4gh:VA.<digest>` identifier matching what the
-/// equivalent VCF row would produce through `vcf.rs`.
+/// equivalent VCF row would produce through `vcf.rs`. Reads only the
+/// reference bases it needs; the chromosome is never loaded.
 #[cfg(feature = "filesystem")]
 pub fn hgvs_str_to_vrs_id(
     s: &str,
@@ -178,16 +201,16 @@ pub fn hgvs_str_to_vrs_id(
         .get(&chrom_name)
         .ok_or_else(|| BridgeError::UnknownChrom(chrom_name.clone()))?
         .clone();
-    crate::vcf::ensure_resident(refget, &raw_digest).map_err(BridgeError::Refget)?;
-    let seq = ref_view_for(refget, &raw_digest, &chrom_name)?;
+    ensure_sequence_known(refget, &raw_digest)?;
+    let seq = store_ref_seq(refget, &raw_digest, &chrom_name)?;
     let mut warnings = Vec::new();
-    let parts = build_allele_parts(&variant, provider, &chrom_name, &raw_digest, &seq, &mut warnings)?;
-    let value = finalize_vrs_id(&parts, &seq)?;
+    let parts = checked(&seq, build_allele_parts(&variant, provider, &chrom_name, &raw_digest, &seq, &mut warnings))?;
+    let value = checked(&seq, finalize_vrs_id(&parts, &seq))?;
     Ok(Bridged { value, warnings })
 }
 
-/// Read-only store variant of [`hgvs_to_allele`]. Referenced sequences must be
-/// resident (Full/encoded) in the store; reference bases are decoded on the fly.
+/// Read-only store variant of [`hgvs_to_allele`]. Reference bases are read
+/// from the store on demand; nothing needs to be loaded first.
 pub fn hgvs_to_allele_readonly(
     variant: &HgvsVariant<'_>,
     provider: &dyn TranscriptProvider,
@@ -198,13 +221,14 @@ pub fn hgvs_to_allele_readonly(
     let raw_digest = name_to_digest
         .get(&chrom_name)
         .ok_or_else(|| BridgeError::UnknownChrom(chrom_name.clone()))?;
-    let seq = ref_view_for(refget, raw_digest, &chrom_name)?;
+    let seq = store_ref_seq(refget, raw_digest, &chrom_name)?;
     let mut warnings = Vec::new();
-    let parts = build_allele_parts(variant, provider, &chrom_name, raw_digest, &seq, &mut warnings)?;
+    let parts = checked(&seq, build_allele_parts(variant, provider, &chrom_name, raw_digest, &seq, &mut warnings))?;
     Ok(Bridged { value: parts.allele, warnings })
 }
 
-/// Read-only store variant of [`hgvs_str_to_vrs_id`].
+/// Read-only store variant of [`hgvs_str_to_vrs_id`]. Reference bases are
+/// read from the store on demand; nothing needs to be loaded first.
 pub fn hgvs_str_to_vrs_id_readonly(
     s: &str,
     provider: &dyn TranscriptProvider,
@@ -216,10 +240,10 @@ pub fn hgvs_str_to_vrs_id_readonly(
     let raw_digest = name_to_digest
         .get(&chrom_name)
         .ok_or_else(|| BridgeError::UnknownChrom(chrom_name.clone()))?;
-    let seq = ref_view_for(refget, raw_digest, &chrom_name)?;
+    let seq = store_ref_seq(refget, raw_digest, &chrom_name)?;
     let mut warnings = Vec::new();
-    let parts = build_allele_parts(&variant, provider, &chrom_name, raw_digest, &seq, &mut warnings)?;
-    let value = finalize_vrs_id(&parts, &seq)?;
+    let parts = checked(&seq, build_allele_parts(&variant, provider, &chrom_name, raw_digest, &seq, &mut warnings))?;
+    let value = checked(&seq, finalize_vrs_id(&parts, &seq))?;
     Ok(Bridged { value, warnings })
 }
 
