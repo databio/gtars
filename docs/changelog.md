@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add `cache_sequences(digests, jobs)` to download sequences from a remote store into the local cache in parallel without loading them into memory; works with standalone and packed remotes
 - Publish cached files fetched from a remote by rename, so another process never reads a partial file
 - HGVS lookups and `.reftx` reads fetch only the bases and record they need, not the whole chromosome or file
+- Remote reads reuse one HTTP connection pool instead of opening a new connection per request
 
 ### Python bindings (`gtars` PyPI package)
 - Add `RefgetStore.cache_sequences` and `ReadonlyRefgetStore.cache_sequences`, returning a `CacheReport`

@@ -252,19 +252,25 @@ type RemoteAgent = ();
 #[cfg(not(feature = "http"))]
 fn remote_agent() -> RemoteAgent {}
 
-/// The HTTP agent for remote store reads. Connect and response-header
-/// timeouts only: a chromosome body can take minutes, so the body read has no
-/// limit. Keeps up to 64 idle connections per host, so a pool of parallel
-/// downloads sharing the agent can each keep its own.
+/// The process-wide HTTP agent for remote store reads, built once; clones
+/// share its connection pool, so every fetch reuses warm connections. Connect
+/// and response-header timeouts only: a chromosome body can take minutes, so
+/// the body read has no limit. Keeps up to 64 idle connections per host, so a
+/// pool of parallel downloads sharing the agent can each keep its own.
 #[cfg(feature = "http")]
 fn remote_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_connect(Some(std::time::Duration::from_secs(30)))
-        .timeout_recv_response(Some(std::time::Duration::from_secs(60)))
-        .max_idle_connections(64)
-        .max_idle_connections_per_host(64)
-        .build()
-        .into()
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            ureq::Agent::config_builder()
+                .timeout_connect(Some(std::time::Duration::from_secs(30)))
+                .timeout_recv_response(Some(std::time::Duration::from_secs(60)))
+                .max_idle_connections(64)
+                .max_idle_connections_per_host(64)
+                .build()
+                .into()
+        })
+        .clone()
 }
 
 /// Join a remote base URL and a store-relative path.
@@ -344,9 +350,12 @@ fn open_remote_range_with(
         ));
     }
 
+    // `limit` (not `take`) so the reader reaches the body's end, which returns
+    // the connection to the agent's pool for the next request; a longer body
+    // is an error rather than silently truncated.
     Ok(Box::new(BufReader::with_capacity(
         64 * 1024,
-        response.into_body().into_reader().take(byte_len),
+        response.into_body().into_with_config().limit(byte_len).reader(),
     )))
 }
 
@@ -374,7 +383,7 @@ fn open_remote_range_with(
     ))
 }
 
-/// [`open_remote_file_with`] on a fresh agent (one connection per call).
+/// [`open_remote_file_with`] on the shared agent.
 #[cfg(feature = "http")]
 pub(crate) fn open_remote_file(
     remote: &str,
@@ -383,7 +392,7 @@ pub(crate) fn open_remote_file(
     open_remote_file_with(&remote_agent(), remote, relpath)
 }
 
-/// [`open_remote_range_with`] on a fresh agent (one connection per call).
+/// [`open_remote_range_with`] on the shared agent.
 fn open_remote_range(
     remote: &str,
     relpath: &Path,
