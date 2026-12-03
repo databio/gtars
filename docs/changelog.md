@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Python bindings (`gtars` PyPI package)
 - Add `RefgetStore.cache_sequences` and `ReadonlyRefgetStore.cache_sequences`, returning a `CacheReport`
+- Include the LICENSE file and BSD-2-Clause license metadata in the sdist and wheels
 
 ### CLI (`gtars-cli`)
 - Add `gtars refget cache` to prefetch a remote store's sequences into a local cache directory
