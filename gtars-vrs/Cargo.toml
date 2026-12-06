@@ -97,3 +97,8 @@ required-features = ["filesystem"]
 [[example]]
 name = "gnomad_vrs_store_rgvcf"
 required-features = ["filesystem"]
+
+# VCF-input baseline for the rgvcf bench (serial and BGZF-block-parallel).
+[[example]]
+name = "vrs_vcf_bench"
+required-features = ["filesystem"]
