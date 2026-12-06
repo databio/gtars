@@ -31,6 +31,9 @@ mod prep;
 #[cfg(feature = "refget")]
 mod refget;
 
+#[cfg(feature = "rgvcf")]
+mod rgvcf;
+
 use anyhow::Result;
 use clap::Command;
 
@@ -80,6 +83,9 @@ fn build_parser() -> Command {
 
     #[cfg(feature = "refget")]
     let cmd = cmd.subcommand(refget::cli::create_refget_cli());
+
+    #[cfg(feature = "rgvcf")]
+    let cmd = cmd.subcommand(rgvcf::cli::create_rgvcf_cli());
 
     cmd
 }
@@ -182,6 +188,14 @@ fn main() -> Result<()> {
         #[cfg(feature = "refget")]
         Some((refget::cli::REFGET_CMD, matches)) => {
             refget::handlers::run_refget(matches)?;
+        }
+
+        //
+        // RGVCF
+        //
+        #[cfg(feature = "rgvcf")]
+        Some((rgvcf::cli::RGVCF_CMD, matches)) => {
+            rgvcf::handlers::run_rgvcf(matches)?;
         }
 
         _ => unreachable!("Subcommand not found"),

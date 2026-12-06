@@ -19,6 +19,8 @@ mod tokenizers;
 mod utils;
 #[cfg(feature = "lola")]
 mod lola;
+#[cfg(feature = "rgvcf")]
+mod rgvcf;
 #[cfg(feature = "vrs")]
 mod vrs;
 
@@ -95,6 +97,13 @@ fn gtars(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
         vrs::hgvs::register(py, &hgvs_mod)?;
         vrs_module_ref.add_submodule(&hgvs_mod)?;
         sys_modules.set_item("gtars.vrs.hgvs", &hgvs_mod)?;
+    }
+
+    #[cfg(feature = "rgvcf")]
+    {
+        let rgvcf_module = pyo3::wrap_pymodule!(rgvcf::rgvcf);
+        m.add_wrapped(rgvcf_module)?;
+        sys_modules.set_item("gtars.rgvcf", m.getattr("rgvcf")?)?;
     }
 
     // add constants

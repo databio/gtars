@@ -22,14 +22,16 @@
 //! position order).
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{anyhow, bail, Context, Result};
-use gtars_refget::store::ReadonlyRefgetStore;
-use gtars_rgvcf::{Record as RgvcfRecord, RgvcfReader};
+use gtars_refget::store::{ReadonlyRefgetStore, RefgetStore};
+use gtars_rgvcf::{EncodeStats, Record as RgvcfRecord, RgvcfReader};
 
 use crate::digest::DigestWriter;
 use crate::normalize::{normalize_ref, ref_view_for, RefSeq, RefView};
+use crate::vcf::build_name_to_digest;
 
 /// Emitted per VRS ID. Matches `crate::vcf::VrsResult` field-for-field
 /// except the enclosing type name (so downstream sinks are swappable).
@@ -312,4 +314,27 @@ where
     })?;
 
     Ok(n_total.load(Ordering::Relaxed))
+}
+
+/// Encode a position-sorted VCF (plain, gzip or BGZF) to rgvcf against a
+/// collection in `store`. Uses the store's first collection when
+/// `collection_digest` is `None`.
+pub fn encode_vcf_with_store(
+    store: &mut RefgetStore,
+    collection_digest: Option<&str>,
+    vcf_path: &Path,
+    out_path: &Path,
+) -> Result<EncodeStats> {
+    let collection_digest = match collection_digest {
+        Some(digest) => digest.to_owned(),
+        None => {
+            let paged = store.list_collections(0, 1, &[]).context("list collections")?;
+            match paged.results.first() {
+                Some(meta) => meta.digest.clone(),
+                None => bail!("store has no collections"),
+            }
+        }
+    };
+    let name_to_digest = build_name_to_digest(store, &collection_digest)?;
+    gtars_rgvcf::encode_vcf(vcf_path, &collection_digest, &name_to_digest, out_path)
 }

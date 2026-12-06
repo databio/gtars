@@ -9,7 +9,7 @@ name = "gtars"
 crate-type = ["cdylib"]
 
 [features]
-default = ["refget", "tokenizers", "genomic_distributions", "models", "utils", "lola", "vrs", "reftx"]
+default = ["refget", "tokenizers", "genomic_distributions", "models", "utils", "lola", "vrs", "reftx", "rgvcf"]
 refget = ["dep:gtars-refget"]
 tokenizers = ["dep:gtars-tokenizers", "dep:gtars-core"]
 genomic_distributions = ["dep:gtars-genomicdist"]
@@ -24,6 +24,9 @@ reftx = ["dep:gtars-refget", "gtars-refget?/transcripts", "gtars-refget?/filesys
 # (gtars_vrs::provider::TxProvider, behind gtars-vrs's `transcripts` feature),
 # which now lives over the relocated gtars-refget transcript store.
 vrs = ["dep:gtars-vrs", "gtars-vrs?/transcripts", "reftx"]
+# rgvcf is the `gtars.rgvcf` Python submodule: the VCF -> rgvcf encoder. It
+# reaches the encoder through gtars-vrs's store helper.
+rgvcf = ["vrs"]
 
 [dependencies]
 anyhow = { workspace = true }

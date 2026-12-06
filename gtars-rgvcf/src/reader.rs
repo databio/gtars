@@ -333,7 +333,7 @@ fn parse_sidecar_entry(
     let ref_len = read_u16_le(mmap, &mut cur)? as usize;
     let ref_ = &mmap[cur..cur + ref_len];
     cur += ref_len;
-    let num_alts = read_u8(mmap, &mut cur)? as usize;
+    let num_alts = read_u16_le(mmap, &mut cur)? as usize;
     let mut alts: SmallVec<[&[u8]; 2]> = SmallVec::with_capacity(num_alts);
     for _ in 0..num_alts {
         let alt_len = read_u16_le(mmap, &mut cur)? as usize;
