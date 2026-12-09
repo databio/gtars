@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### CLI (`gtars-cli`)
 - Add `gtars refget cache` to prefetch a remote store's sequences into a local cache directory
 
+### Uniwig (`gtars-uniwig`)
+- bedGraph and bigWig output is now in correct 0-based half-open coordinates; earlier builds wrote every row shifted two bases to the left and could run the last row past the chromosome end
+- A failed bigWig conversion now returns an error and removes the partial file, where it used to print a message and exit 0
+- Core tracks from BED and narrowPeak input now include the last base of each interval (`chr1 10 15` covers bases 10 to 14, not 10 to 13), in both the batch and streaming paths; every core track made by an earlier build is one base short per interval
+
 ## [0.12.0] -- 2026-11-20
 
 Component versions: `gtars-refget` 0.12.0, `gtars` Python package 0.12.0, `gtars-wasm` 0.10.0, `gtars-cli` 0.11.0, `gtars` crate 0.11.0, `gtars-uniwig` 0.10.0, `gtars-vrs` 0.7.3, `gtars-core` 0.5.8, R `gtars` 0.11.0.

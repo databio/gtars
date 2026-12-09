@@ -187,7 +187,11 @@ pub fn core_counts(
     let mut collected_counts: Vec<i32> = Vec::new();
 
     current_start_site = starts_vector[0]; // get first coordinate position
+    // An end `e` is the last covered 1-based position (BED end, kept as is by
+    // the reader), so the count drops at `e + 1`. Every end site is stored
+    // that way, here and when collected below.
     current_end_site = ends_vector[0];
+    current_end_site.0 += 1;
 
     if current_start_site.0 < 1 {
         current_start_site.0 = 1;
@@ -217,7 +221,8 @@ pub fn core_counts(
 
         let current_index = index;
 
-        collected_end_sites.push(ends_vector[current_index]);
+        let (end, end_score) = ends_vector[current_index];
+        collected_end_sites.push((end + 1, end_score));
 
         if current_start_site.0 == prev_coordinate_value {
             let current_score = current_start_site.1;
@@ -533,7 +538,9 @@ pub fn fixed_core_counts_bam_to_bw(
     };
 
     let mut current_start_site = first_record.alignment_start().unwrap().unwrap().get() as i32;
-    let mut current_end_site = first_record.alignment_end().unwrap().unwrap().get() as i32;
+    // alignment_end is the last covered 1-based position, so the count drops
+    // at alignment_end + 1. Every end site is stored that way.
+    let mut current_end_site = first_record.alignment_end().unwrap().unwrap().get() as i32 + 1;
 
     if current_start_site < 1 {
         current_start_site = 1;
@@ -549,7 +556,7 @@ pub fn fixed_core_counts_bam_to_bw(
         let unwrapped_coord = coord.unwrap().clone();
         let mut current_start_site =
             unwrapped_coord.alignment_start().unwrap().unwrap().get() as i32;
-        let new_end_site = unwrapped_coord.alignment_end().unwrap().unwrap().get() as i32;
+        let new_end_site = unwrapped_coord.alignment_end().unwrap().unwrap().get() as i32 + 1;
 
         count += 1;
 
@@ -1073,7 +1080,9 @@ pub fn variable_core_counts_bam_to_bw(
     };
 
     let mut current_start_site = first_record.alignment_start().unwrap().unwrap().get() as i32;
-    let mut current_end_site = first_record.alignment_end().unwrap().unwrap().get() as i32;
+    // alignment_end is the last covered 1-based position, so the count drops
+    // at alignment_end + 1. Every end site is stored that way.
+    let mut current_end_site = first_record.alignment_end().unwrap().unwrap().get() as i32 + 1;
 
     if current_start_site < 1 {
         current_start_site = 1;
@@ -1089,7 +1098,7 @@ pub fn variable_core_counts_bam_to_bw(
         let unwrapped_coord = coord.unwrap().clone();
         let mut current_start_site =
             unwrapped_coord.alignment_start().unwrap().unwrap().get() as i32;
-        let new_end_site = unwrapped_coord.alignment_end().unwrap().unwrap().get() as i32;
+        let new_end_site = unwrapped_coord.alignment_end().unwrap().unwrap().get() as i32 + 1;
 
         count += 1;
 

@@ -36,46 +36,39 @@ pub fn clamped_start_position_zero_pos(start: i32, smoothsize: i32) -> i32 {
     std::cmp::max(0, start - smoothsize)
 }
 
-/// Attempt to compress counts before writing to bedGraph
-pub fn compress_counts(
-    count_results: &mut (Vec<u32>, Vec<i32>),
-    start_position: i32,
-) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+/// Run-length encode per-position counts into bedGraph rows.
+///
+/// `count_results.0` holds the counts and `count_results.1` the position of
+/// each count. Positions are 1-based, so the count at position `p` belongs to
+/// the 0-based half-open bedGraph interval `[p - 1, p)`. A run of equal counts
+/// becomes one row that reaches up to the start of the next run; the last row
+/// ends at the last position, which the counting functions bound by the
+/// chromosome size.
+pub fn compress_counts(count_results: &(Vec<u32>, Vec<i32>)) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let (counts, positions) = count_results;
     let mut final_starts: Vec<u32> = Vec::new();
     let mut final_ends: Vec<u32> = Vec::new();
     let mut final_counts: Vec<u32> = Vec::new();
 
-    // .0 are the counts, .1 are the positions to track
-    let mut previous_count = count_results.0[0];
-
-    let previous_start = start_position as u32;
-    let mut current_start = previous_start;
-
-    let mut current_end = start_position as u32;
-
-    for (u, _i) in count_results.0.iter().zip(count_results.1.iter()) {
-        let current_count = *u;
-        current_end += 1;
-
-        if current_count != previous_count {
-            final_starts.push(current_start);
-            final_ends.push(current_end);
-            final_counts.push(previous_count);
-            current_start = current_end;
-            previous_count = current_count;
-        } else {
-            previous_count = current_count;
-        }
+    if counts.is_empty() {
+        return (final_starts, final_ends, final_counts);
     }
 
-    // Must add these lines else we will not get the closing interval (since previous count will be = current count at the close).
-    final_starts.push(current_start);
-    final_ends.push(current_end);
-    final_counts.push(previous_count);
+    let zero_based = |position: i32| (position - 1) as u32;
 
-    // println!("Final Starts:{:?}", final_starts);
-    // println!("Final Ends:{:?}", final_ends);
-    // println!("Final Counts:{:?}", final_counts);
+    let mut run_start = zero_based(positions[0]);
+    for i in 1..counts.len() {
+        if counts[i] != counts[i - 1] {
+            let boundary = zero_based(positions[i]);
+            final_starts.push(run_start);
+            final_ends.push(boundary);
+            final_counts.push(counts[i - 1]);
+            run_start = boundary;
+        }
+    }
+    final_starts.push(run_start);
+    final_ends.push(positions[positions.len() - 1] as u32);
+    final_counts.push(counts[counts.len() - 1]);
 
     (final_starts, final_ends, final_counts)
 }
