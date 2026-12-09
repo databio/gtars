@@ -191,11 +191,12 @@ impl UniwigStreamProcessor {
                 (ws, we)
             }
             CountType::Core => {
-                // Window spans [start+1, end-1] (no smoothing)
+                // Window spans [start+1, end] (no smoothing)
                 // start+1 converts 0-based BED start to 1-based
-                // end-1 because BED end is exclusive
+                // end is the last covered position (already 1-based since
+                // BED end is exclusive)
                 let ws = record.start + 1;
-                let we = record.end - 1;
+                let we = record.end;
                 if we < ws {
                     return; // degenerate interval, skip
                 }
@@ -721,11 +722,12 @@ mod tests {
     fn test_core_count_type() {
         let bed = b"chr1\t10\t15\n";
         let records = run_processor(bed, 0, 1, CountType::Core, HashMap::new());
-        // Core: window = [start+1, end-1] = [11, 14]
+        // BED 10-15 is 0-based bases 10..=14, which are 1-based positions
+        // [start+1, end] = [11, 15]: five positions.
         let non_zero: Vec<_> = records.iter().filter(|r| r.count > 0).collect();
-        assert_eq!(non_zero.len(), 4); // positions 11, 12, 13, 14
+        assert_eq!(non_zero.len(), 5); // positions 11, 12, 13, 14, 15
         assert_eq!(non_zero[0].position, 11);
-        assert_eq!(non_zero[3].position, 14);
+        assert_eq!(non_zero[4].position, 15);
     }
 
     // Test 8: End count type
@@ -902,12 +904,18 @@ mod tests {
 
         let records = run_processor(bed, 0, 1, CountType::Core, chrom_sizes);
 
-        // Core ranges: [3,5], [5,6], [6,8], [8,11] => contiguous positions 3-11
-        // No trailing zero padding
-        let expected_counts: Vec<u32> = vec![1, 1, 2, 2, 1, 2, 1, 1, 1];
+        // Core ranges, 1-based [start+1, end]: [3,6], [5,7], [6,9], [8,12]
+        //   position: 3 4 5 6 7 8 9 10 11 12
+        //   [3,6]:    1 1 1 1
+        //   [5,7]:        1 1 1
+        //   [6,9]:          1 1 1 1
+        //   [8,12]:             1 1 1  1  1
+        //   count:    1 1 2 3 2 2 2 1  1  1
+        // Contiguous positions 3-12, no trailing zero padding
+        let expected_counts: Vec<u32> = vec![1, 1, 2, 3, 2, 2, 2, 1, 1, 1];
 
         assert_eq!(records[0].position, 3);
-        assert_eq!(records.len(), 9, "Expected 9 records (positions 3-11)");
+        assert_eq!(records.len(), 10, "Expected 10 records (positions 3-12)");
 
         for (i, expected) in expected_counts.iter().enumerate() {
             assert_eq!(
