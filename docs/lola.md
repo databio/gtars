@@ -1,6 +1,6 @@
 # gtars-lola
 
-Rust port of the R [LOLA](http://lola.databio.org/) (Locus Overlap Analysis) package: region-set enrichment testing against a database of reference region sets, using Fisher's exact test on 2×2 contingency tables.
+Rust port of the R [LOLA](https://docs.bedbase.org/lola/) (Locus Overlap Analysis) package: region-set enrichment testing against a database of reference region sets, using Fisher's exact test on 2×2 contingency tables.
 
 Given a **user set** of regions (your peaks), a **universe** (the background you consider sampleable — typically a union of publicly available peak sets), and a **region database** (LOLA core or custom), `gtars-lola` computes for every database set the probability that your user set's overlap with that database set is larger (or smaller) than expected under the null.
 
@@ -353,4 +353,4 @@ pub enum LolaError {
 
 - **[gtars-igd](igd.md)** — the overlap index that backs `RegionDB.igd`. Worth reading if you're tuning universe construction or wrapping your own database.
 - **[gtars-core](core.md)** — `RegionSet` and `RegionSetList`, the input/output types throughout this page (plus the `concat`/`disjoin` operations used by `build_restricted_universe`).
-- **R LOLA** ([docs](http://lola.databio.org/)) — the reference implementation this port targets.
+- **R LOLA** ([docs](https://docs.bedbase.org/lola/)) — the reference implementation this port targets.
