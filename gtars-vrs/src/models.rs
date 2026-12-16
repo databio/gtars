@@ -3,6 +3,32 @@
 //! Minimal structs representing GA4GH VRS objects — just enough
 //! for canonical JSON serialization and digest computation.
 
+/// The VRS version whose rules a computed identifier follows.
+///
+/// The versions give the same identifier for every allele except some insertions
+/// into repeats, whose `repeatSubunitLength` is the longest repeat unit that fits
+/// in VRS 2.0 and the shortest in VRS 2.1. Inserting `AA` into a run of `A`s has
+/// unit 2 in VRS 2.0 and unit 1 in VRS 2.1.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VrsVersion {
+    /// Used by gnomAD v4.1.1 and by vrs-python releases up to 2.3.
+    #[default]
+    V2_0,
+    V2_1,
+}
+
+impl std::str::FromStr for VrsVersion {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "2.0" => Ok(Self::V2_0),
+            "2.1" => Ok(Self::V2_1),
+            _ => Err(format!("unsupported VRS version {s:?}: use \"2.0\" or \"2.1\"")),
+        }
+    }
+}
+
 /// A reference to a specific sequence identified by its refget accession.
 #[derive(Debug, Clone)]
 pub struct SequenceReference {
@@ -23,7 +49,8 @@ pub struct SequenceLocation {
 pub enum AlleleState {
     /// A literal sequence expression (SNV, indel, MNV).
     LiteralSequenceExpression { sequence: String },
-    /// A reference-length expression (for CNVs/repeats).
+    /// A reference-length expression: a sequence that can be derived from the
+    /// reference (deletions, repeat insertions, reference alleles).
     ReferenceLengthExpression {
         length: u64,
         repeat_subunit_length: u64,

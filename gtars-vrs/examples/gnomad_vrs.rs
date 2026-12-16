@@ -6,6 +6,7 @@
 use std::time::Instant;
 
 use gtars_refget::store::{FastaImportOptions, RefgetStore};
+use gtars_vrs::VrsVersion;
 use gtars_vrs::vcf::compute_vrs_ids_streaming;
 
 fn main() {
@@ -41,7 +42,7 @@ fn main() {
     eprintln!("\nProcessing VCF: {}", vcf_path);
     println!("chrom\tpos\tref\talt\tvrs_id");
     let t1 = Instant::now();
-    let count = compute_vrs_ids_streaming(&mut store, collection_digest, vcf_path, |r| {
+    let count = compute_vrs_ids_streaming(&mut store, collection_digest, vcf_path, VrsVersion::V2_0, |r| {
         println!(
             "{}\t{}\t{}\t{}\t{}",
             r.chrom, r.pos, r.ref_allele, r.alt_allele, r.vrs_id

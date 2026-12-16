@@ -6,7 +6,7 @@
 //! `resolve_raw_digest`, `synthetic_dir`, `CHROM_NAME`, `fixtures_dir`) is
 //! deduplicated into `tests/common/mod.rs`.
 //!
-//! Layer 1: VRS round-trip self-consistency (HGVS path vs VCF path).
+//! Layer 1: HGVS path vs VCF path vs the ID vrs-python computed.
 //! Layer 2: coordinate transformation correctness (mapper output vs
 //!          generator-recorded `expected_pos`).
 //! Layer 3: equivalence-group collapse — all representations of a variant must
@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 
 use gtars_refget::store::RefgetStore;
+use gtars_vrs::VrsVersion;
 use gtars_vrs::TxProvider;
 use gtars_vrs::digest::DigestWriter;
 use gtars_vrs::hgvs::bridge::hgvs_str_to_vrs_id;
@@ -119,7 +120,7 @@ fn run_case(
 ) -> CaseOutcome {
     // Negative cases: assert hgvs_str_to_vrs_id errors.
     if !case.expected_error.is_empty() {
-        match hgvs_str_to_vrs_id(&case.hgvs_string, provider, store, coll) {
+        match hgvs_str_to_vrs_id(&case.hgvs_string, provider, store, coll, VrsVersion::V2_0) {
             Ok(b) => CaseOutcome::NegativeFail(format!(
                 "expected error {} but got Ok({})",
                 case.expected_error, b.value
@@ -166,7 +167,7 @@ fn run_case(
         }
 
         // Layer 1: bridge VRS ID == VCF-equivalent VRS ID.
-        let bridge_id = match hgvs_str_to_vrs_id(&case.hgvs_string, provider, store, coll) {
+        let bridge_id = match hgvs_str_to_vrs_id(&case.hgvs_string, provider, store, coll, VrsVersion::V2_0) {
             Ok(b) => b.value,
             Err(e) => {
                 // Distinguish layer-2 failure (mapper) vs bridge error.
@@ -199,13 +200,9 @@ fn run_case(
             Ok(n) => n,
             Err(e) => return CaseOutcome::Layer1Fail(format!("normalize errored: {:?}", e)),
         };
-        let mut writer = DigestWriter::new();
-        let vcf_id = writer.allele_identifier_literal(
-            &sq,
-            norm.start,
-            norm.end,
-            std::str::from_utf8(&norm.allele).unwrap(),
-        );
+        let vcf_id = DigestWriter::default()
+            .normalized_allele_identifier(&sq, &norm)
+            .unwrap();
 
         if bridge_id != vcf_id {
             return CaseOutcome::Layer1Fail(format!("bridge_id={} vcf_id={}", bridge_id, vcf_id));
@@ -435,7 +432,7 @@ fn compute_member_vrs_id(
 ) -> Result<String, String> {
     match member.member_kind.as_str() {
         "hgvs_g" | "hgvs_c" | "hgvs_n" => {
-            hgvs_str_to_vrs_id(&member.expression, provider, store, coll)
+            hgvs_str_to_vrs_id(&member.expression, provider, store, coll, VrsVersion::V2_0)
                 .map(|b| b.value)
                 .map_err(|e| format!("{:?}", e))
         }
@@ -460,13 +457,9 @@ fn compute_member_vrs_id(
             let pos_ib = pos.saturating_sub(1);
             let norm = normalize(&raw, pos_ib, ref_str.as_bytes(), alt_str.as_bytes())
                 .map_err(|e| format!("normalize errored: {:?}", e))?;
-            let mut writer = DigestWriter::new();
-            Ok(writer.allele_identifier_literal(
-                &sq,
-                norm.start,
-                norm.end,
-                std::str::from_utf8(&norm.allele).unwrap(),
-            ))
+            Ok(DigestWriter::default()
+                .normalized_allele_identifier(&sq, &norm)
+                .unwrap())
         }
         other => Err(format!("unknown member_kind {:?}", other)),
     }

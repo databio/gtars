@@ -12,9 +12,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - HGVS lookups and `.reftx` reads fetch only the bases and record they need, not the whole chromosome or file
 - Remote reads reuse one HTTP connection pool instead of opening a new connection per request
 
+### VRS (`gtars-vrs`)
+- Breaking: fix the VRS IDs of deletions, repeat insertions, and reference alleles, which did not match vrs-python or gnomAD. Their state is now a `ReferenceLengthExpression`, as VRS 2.x requires (#282). Recompute any stored IDs for these alleles; IDs of substitutions and other insertions are unchanged.
+- Breaking: support VRS 2.1 as well as 2.0. Every function that computes IDs takes a `VrsVersion`, and so does `DigestWriter::new`. The versions differ only for some insertions into repeats.
+- Breaking: `NormalizedAllele` has a new `repeat_unit` field, and normalizing a reference allele keeps its input location. Use the new `DigestWriter::normalized_allele_identifier` to get the ID of a normalized allele.
+
 ### Python bindings (`gtars` PyPI package)
 - Add `RefgetStore.cache_sequences` and `ReadonlyRefgetStore.cache_sequences`, returning a `CacheReport`
 - Include the LICENSE file and BSD-2-Clause license metadata in the sdist and wheels
+- Breaking: `vrs_id` and `vrs_digest` require a `repeat_subunit_length` argument; pass the value `normalize_allele` now returns
+- Add `vrs_version` (`"2.0"`, the default, or `"2.1"`) to `compute_vrs_ids`, `compute_vrs_ids_parallel`, `hgvs_to_vrs_id`, and `normalize_allele`
+
+### WASM (`gtars-wasm`)
+- Add an optional last argument, `vrs_version`, to the functions that compute VRS IDs
 
 ### CLI (`gtars-cli`)
 - Add `gtars refget cache` to prefetch a remote store's sequences into a local cache directory

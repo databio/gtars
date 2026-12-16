@@ -633,13 +633,20 @@ impl RefgetStore {
     /// (`add_sequence` / `add_encoded_sequence`). Uses a `NoTranscriptProvider`,
     /// so only `g.` resolves; for `c.`/`n.` use
     /// [`hgvs_to_vrs_id_with_transcripts`](RefgetStore::hgvs_to_vrs_id_with_transcripts).
+    /// `vrs_version` is `"2.0"` (the default when omitted) or `"2.1"`.
     #[wasm_bindgen]
-    pub fn hgvs_to_vrs_id(&self, hgvs: &str) -> Result<String, JsValue> {
+    pub fn hgvs_to_vrs_id(
+        &self,
+        hgvs: &str,
+        vrs_version: Option<String>,
+    ) -> Result<String, JsValue> {
+        let version = crate::hgvs::parse_vrs_version(vrs_version)?;
         gtars_vrs::hgvs::bridge::hgvs_str_to_vrs_id_readonly(
             hgvs,
             &gtars_vrs::provider::NoTranscriptProvider,
             self.inner_readonly(),
             self.name_to_digest(),
+            version,
         )
         .map(|b| b.value)
         .map_err(|e| JsValue::from_str(&format!("{e}")))
@@ -660,12 +667,15 @@ impl RefgetStore {
         &self,
         hgvs: &str,
         transcripts: &crate::transcripts::TranscriptStore,
+        vrs_version: Option<String>,
     ) -> Result<String, JsValue> {
+        let version = crate::hgvs::parse_vrs_version(vrs_version)?;
         gtars_vrs::hgvs::bridge::hgvs_str_to_vrs_id_readonly(
             hgvs,
             transcripts.provider(),
             self.inner_readonly(),
             self.name_to_digest(),
+            version,
         )
         .map(|b| b.value)
         .map_err(|e| JsValue::from_str(&format!("{e}")))
@@ -791,6 +801,7 @@ mod tests {
             &gtars_vrs::provider::NoTranscriptProvider,
             store.inner_readonly(),
             store.name_to_digest(),
+            gtars_vrs::VrsVersion::V2_0,
         )
         .expect("readonly bridge should succeed")
         .value
@@ -843,7 +854,7 @@ mod tests {
             .expect("add_sequence");
         // The store method resolves against the resident genome (no per-call
         // store rebuild) and must match the same golden id.
-        let id = store.hgvs_to_vrs_id("chrF:g.6C>T").expect("hgvs_to_vrs_id");
+        let id = store.hgvs_to_vrs_id("chrF:g.6C>T", None).expect("hgvs_to_vrs_id");
         assert_eq!(id, GOLDEN_CHRF_G6CT_VRS_ID);
     }
 

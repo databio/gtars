@@ -34,13 +34,9 @@ pub fn vcf_equiv_vrs_id_with_sq(
     alt: &[u8],
 ) -> String {
     let norm = normalize(seq, pos_ib, refb, alt).unwrap();
-    let mut writer = DigestWriter::new();
-    writer.allele_identifier_literal(
-        sq,
-        norm.start,
-        norm.end,
-        std::str::from_utf8(&norm.allele).unwrap(),
-    )
+    DigestWriter::default()
+        .normalized_allele_identifier(sq, &norm)
+        .unwrap()
 }
 
 /// Compute the canonical VRS id via the normalize+digest path, deriving the
@@ -60,13 +56,9 @@ pub fn vcf_equiv_vrs_id_from_bases(
         .clone();
     let sq = format!("SQ.{raw}");
     let norm = normalize(bases, pos_ib, refb, alt).unwrap();
-    let mut writer = DigestWriter::new();
-    writer.allele_identifier_literal(
-        &sq,
-        norm.start,
-        norm.end,
-        std::str::from_utf8(&norm.allele).unwrap(),
-    )
+    DigestWriter::default()
+        .normalized_allele_identifier(&sq, &norm)
+        .unwrap()
 }
 
 // ============================================================================

@@ -21,6 +21,7 @@
 use std::collections::HashMap;
 
 use gtars_refget::store::{FastaImportOptions, RefgetStore};
+use gtars_vrs::VrsVersion;
 use gtars_vrs::hgvs::bridge::{BridgeError, hgvs_str_to_vrs_id, hgvs_to_allele};
 use gtars_vrs::models::SequenceLocation;
 use gtars_vrs::provider::{ProviderError, TranscriptProvider};
@@ -204,6 +205,7 @@ fn case_g_baseline_sub() {
         &provider,
         &mut store,
         &coll,
+        VrsVersion::V2_0,
     )
     .unwrap()
     .value;
@@ -217,7 +219,7 @@ fn case_g_baseline_sub() {
 fn case_c_forward_sub() {
     // c.2C>T on TX_FWD → genomic ib 5 (chrF[5]='C') → C>T
     let (mut store, provider, coll, _temp) = build_store_and_provider();
-    let id = hgvs_str_to_vrs_id(&format!("{TX_FWD}:c.2C>T"), &provider, &mut store, &coll)
+    let id = hgvs_str_to_vrs_id(&format!("{TX_FWD}:c.2C>T"), &provider, &mut store, &coll, VrsVersion::V2_0)
         .unwrap()
         .value;
     let raw = raw_digest(&mut store, CHR_F_NAME, &coll);
@@ -234,7 +236,7 @@ fn case_c_reverse_sub() {
     //         0123456789012345678901234567890123456789
     // chrR[29] = 'C'. Reverse-strand: HGVS G → genomic C (revcomp). HGVS A (alt) → genomic T.
     let (mut store, provider, coll, _temp) = build_store_and_provider();
-    let id = hgvs_str_to_vrs_id(&format!("{TX_REV}:c.1G>A"), &provider, &mut store, &coll)
+    let id = hgvs_str_to_vrs_id(&format!("{TX_REV}:c.1G>A"), &provider, &mut store, &coll, VrsVersion::V2_0)
         .unwrap()
         .value;
     let raw = raw_digest(&mut store, CHR_R_NAME, &coll);
@@ -247,7 +249,7 @@ fn case_c_reverse_sub() {
 fn case_gene_symbol_to_mane() {
     // GENE_REV → TX_REV → same as case_c_reverse_sub.
     let (mut store, provider, coll, _temp) = build_store_and_provider();
-    let id = hgvs_str_to_vrs_id("GENE_REV:c.1G>A", &provider, &mut store, &coll)
+    let id = hgvs_str_to_vrs_id("GENE_REV:c.1G>A", &provider, &mut store, &coll, VrsVersion::V2_0)
         .unwrap()
         .value;
     let raw = raw_digest(&mut store, CHR_R_NAME, &coll);
@@ -267,6 +269,7 @@ fn case_g_deletion_left_trim() {
         &provider,
         &mut store,
         &coll,
+        VrsVersion::V2_0,
     )
     .unwrap()
     .value;
@@ -287,6 +290,7 @@ fn case_g_insertion() {
         &provider,
         &mut store,
         &coll,
+        VrsVersion::V2_0,
     )
     .unwrap()
     .value;
@@ -305,6 +309,7 @@ fn case_g_dup() {
         &provider,
         &mut store,
         &coll,
+        VrsVersion::V2_0,
     )
     .unwrap()
     .value;
@@ -325,6 +330,7 @@ fn case_c_reverse_delins() {
         &provider,
         &mut store,
         &coll,
+        VrsVersion::V2_0,
     )
     .unwrap()
     .value;
@@ -345,6 +351,7 @@ fn case_c_reverse_ins() {
         &provider,
         &mut store,
         &coll,
+        VrsVersion::V2_0,
     )
     .unwrap()
     .value;
@@ -358,10 +365,10 @@ fn case_c_reverse_ins() {
 fn case_identity_noop() {
     // c.1= identity edge case. chrR[29]='C'. Identity → ref==alt.
     let (mut store, provider, coll, _temp) = build_store_and_provider();
-    let id = hgvs_str_to_vrs_id(&format!("{TX_REV}:c.1="), &provider, &mut store, &coll)
+    let id = hgvs_str_to_vrs_id(&format!("{TX_REV}:c.1="), &provider, &mut store, &coll, VrsVersion::V2_0)
         .unwrap()
         .value;
-    // identity collapses on normalize to start==end, alt empty.
+    // identity keeps its location; the state is a ReferenceLengthExpression.
     let raw = raw_digest(&mut store, CHR_R_NAME, &coll);
     let sq = format!("SQ.{raw}");
     let expected = common::vcf_equiv_vrs_id_with_sq(CHR_R_SEQ, &sq, 29, b"C", b"C");
@@ -382,8 +389,8 @@ fn reverse_strand_from_unloaded_disk_store() {
     let raw = raw_digest(&mut mem, CHR_R_NAME, &coll);
     for edit in ["c.1G>A", "c.1_2delinsAT", "c.1_2insGCG", "c.1_3del"] {
         let hgvs = format!("{TX_REV}:{edit}");
-        let want = hgvs_str_to_vrs_id(&hgvs, &provider, &mut mem, &coll).unwrap();
-        let got = hgvs_str_to_vrs_id(&hgvs, &provider, &mut disk, &coll).unwrap();
+        let want = hgvs_str_to_vrs_id(&hgvs, &provider, &mut mem, &coll, VrsVersion::V2_0).unwrap();
+        let got = hgvs_str_to_vrs_id(&hgvs, &provider, &mut disk, &coll, VrsVersion::V2_0).unwrap();
         assert_eq!(got.value, want.value, "{hgvs}");
     }
     assert!(!disk.is_sequence_loaded(&raw));
@@ -400,6 +407,7 @@ fn err_ref_mismatch() {
         &provider,
         &mut store,
         &coll,
+        VrsVersion::V2_0,
     )
     .unwrap_err();
     assert!(
@@ -419,6 +427,7 @@ fn err_unsupported_protein() {
         &provider,
         &mut store,
         &coll,
+        VrsVersion::V2_0,
     );
     assert!(result.is_err());
     // Expected: either Parse error (parser rejects p.) or UnsupportedReferenceType.
@@ -438,6 +447,7 @@ fn err_unsupported_inv() {
         &provider,
         &mut store,
         &coll,
+        VrsVersion::V2_0,
     );
     // Either parser rejects inv at this grammar position, or bridge errors UnsupportedEdit.
     match err {
@@ -454,6 +464,7 @@ fn err_out_of_bounds() {
         &provider,
         &mut store,
         &coll,
+        VrsVersion::V2_0,
     )
     .unwrap_err();
     assert!(
@@ -466,7 +477,7 @@ fn err_out_of_bounds() {
 #[test]
 fn err_unknown_gene() {
     let (mut store, provider, coll, _temp) = build_store_and_provider();
-    let err = hgvs_str_to_vrs_id("BOGUSGENE:c.1A>T", &provider, &mut store, &coll).unwrap_err();
+    let err = hgvs_str_to_vrs_id("BOGUSGENE:c.1A>T", &provider, &mut store, &coll, VrsVersion::V2_0).unwrap_err();
     assert!(
         matches!(
             err,
@@ -525,7 +536,7 @@ fn readonly_route_a(hgvs: &str, name: &str, bases: &[u8]) -> String {
     let mut name_to_digest = HashMap::new();
     name_to_digest.insert(name.to_string(), raw_digest);
 
-    hgvs_str_to_vrs_id_readonly(hgvs, &NoTranscriptProvider, &store, &name_to_digest)
+    hgvs_str_to_vrs_id_readonly(hgvs, &NoTranscriptProvider, &store, &name_to_digest, VrsVersion::V2_0)
         .unwrap()
         .value
 }
@@ -574,6 +585,7 @@ fn readonly_rejects_transcript_variant() {
         &NoTranscriptProvider,
         &store,
         &name_to_digest,
+        VrsVersion::V2_0,
     );
     assert!(res.is_err(), "c. variant should be rejected in v1");
 }
@@ -633,6 +645,7 @@ fn bridge_matches_independently_computed_vrs_id() {
         &NoTranscriptProvider,
         &store,
         &name_to_digest,
+        VrsVersion::V2_0,
     )
     .unwrap()
     .value;

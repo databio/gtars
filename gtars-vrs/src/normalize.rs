@@ -13,6 +13,8 @@ use std::cell::RefCell;
 use gtars_refget::digest::alphabet::lookup_alphabet;
 use gtars_refget::store::ReadonlyRefgetStore;
 
+use crate::models::VrsVersion;
+
 /// Random-access, single-base view over a reference sequence.
 ///
 /// Implemented for decoded byte slices (`[u8]`) and for the bit-packed
@@ -290,11 +292,57 @@ impl RefSeq for StoreRefSeq<'_> {
 }
 
 /// Result of normalizing an allele against a reference sequence.
+///
+/// To get its VRS ID, use [`DigestWriter::normalized_allele_identifier`], which
+/// hashes the state that `repeat_unit` calls for.
+///
+/// [`DigestWriter::normalized_allele_identifier`]: crate::digest::DigestWriter::normalized_allele_identifier
 #[derive(Debug, Clone, PartialEq)]
 pub struct NormalizedAllele {
     pub start: u64,
     pub end: u64,
+    /// The alternate sequence over `start..end`.
     pub allele: Vec<u8>,
+    /// `Some` when the allele can be derived from the reference. Its VRS state
+    /// is then a `ReferenceLengthExpression` whose `length` is `allele.len()`.
+    /// `None` means the state is a `LiteralSequenceExpression` of `allele`.
+    ///
+    /// For an insertion this is the shortest repeat unit. VRS versions differ in
+    /// the unit they hash: see [`repeat_subunit_length`](Self::repeat_subunit_length).
+    pub repeat_unit: Option<u64>,
+}
+
+impl NormalizedAllele {
+    /// The `repeatSubunitLength` of the allele's `ReferenceLengthExpression` in
+    /// the given VRS version, or `None` if its state is a literal sequence.
+    pub fn repeat_subunit_length(&self, version: VrsVersion) -> Option<u64> {
+        let unit = self.repeat_unit?;
+        let region = self.end - self.start;
+        let inserted = (self.allele.len() as u64).saturating_sub(region);
+        if version == VrsVersion::V2_1 || inserted == 0 {
+            return Some(unit);
+        }
+        // VRS 2.0 takes the longest factor of the inserted length that fits in
+        // the region and recreates the allele. Those are the multiples of the
+        // shortest one.
+        (1..=inserted.min(region) / unit)
+            .rev()
+            .map(|copies| copies * unit)
+            .find(|&length| inserted.is_multiple_of(length))
+    }
+}
+
+/// The shortest repeat unit of an insertion, or `None` if the inserted bases
+/// cannot be derived from the reference.
+///
+/// `alt` is the fully justified alternate sequence: the reference bases of the
+/// region of ambiguity followed by the `inserted` new ones. The unit is a factor
+/// of `inserted`, no longer than that region, whose repetition recreates `alt`.
+fn insertion_repeat_unit(alt: &[u8], inserted: usize) -> Option<usize> {
+    let region = alt.len() - inserted;
+    (1..=inserted.min(region)).find(|&unit| {
+        inserted.is_multiple_of(unit) && (region..alt.len()).all(|i| alt[i] == alt[i - unit])
+    })
 }
 
 /// Trim common prefix from a set of alleles (including the reference).
@@ -460,6 +508,10 @@ impl std::error::Error for NormalizeError {}
 /// This is the VRS normalization algorithm:
 /// 1. Trim common prefix/suffix between ref and alt alleles
 /// 2. Expand by rolling left and right through repeat regions
+/// 3. Decide whether the allele can be derived from the reference, which sets
+///    its VRS state (see [`NormalizedAllele::repeat_unit`])
+///
+/// A reference allele (ref == alt) keeps its input location.
 ///
 /// # Arguments
 /// * `sequence` - Full reference chromosome sequence as bytes
@@ -468,7 +520,8 @@ impl std::error::Error for NormalizeError {}
 /// * `alt_allele` - Alternate allele bytes
 ///
 /// # Returns
-/// `NormalizedAllele` with adjusted start, end, and alternate allele sequence.
+/// `NormalizedAllele` with adjusted start, end, alternate allele sequence, and
+/// repeat unit.
 pub fn normalize(
     sequence: &[u8],
     start: u64,
@@ -538,6 +591,15 @@ pub fn normalize_ref<R: RefSeq + ?Sized>(
     let ref_trimmed = &trimmed_alleles2[0];
     let alt_trimmed = &trimmed_alleles2[1];
 
+    if ref_trimmed.is_empty() && alt_trimmed.is_empty() {
+        return Ok(NormalizedAllele {
+            start,
+            end: start + ref_allele.len() as u64,
+            allele: ref_allele.to_vec(),
+            repeat_unit: Some(ref_allele.len() as u64),
+        });
+    }
+
     // Step 3: Expand (fully-justified normalization)
     // Roll left from start, roll right from end
     let bound_left = 0;
@@ -557,10 +619,20 @@ pub fn normalize_ref<R: RefSeq + ?Sized>(
     new_alt.extend_from_slice(alt_trimmed);
     sequence.extend_range(e, new_end, &mut new_alt);
 
+    // Step 4: Is the allele derived from the reference?
+    let repeat_unit = if alt_trimmed.is_empty() {
+        Some(ref_trimmed.len())
+    } else if ref_trimmed.is_empty() {
+        insertion_repeat_unit(&new_alt, alt_trimmed.len())
+    } else {
+        None
+    };
+
     Ok(NormalizedAllele {
         start: new_start as u64,
         end: new_end as u64,
         allele: new_alt,
+        repeat_unit: repeat_unit.map(|unit| unit as u64),
     })
 }
 
@@ -641,13 +713,41 @@ mod tests {
 
     #[test]
     fn test_normalize_identity() {
-        // ref == alt: no change needed
+        // ref == alt: VRS keeps the input location.
         let seq = b"ACGTACGT";
         let result = normalize(seq, 2, b"GT", b"GT").unwrap();
-        // Fully trimmed away
-        assert_eq!(result.start, 4);
+        assert_eq!(result.start, 2);
         assert_eq!(result.end, 4);
-        assert_eq!(result.allele, b"");
+        assert_eq!(result.allele, b"GT");
+        assert_eq!(result.repeat_subunit_length(VrsVersion::V2_0), Some(2));
+        assert_eq!(result.repeat_subunit_length(VrsVersion::V2_1), Some(2));
+    }
+
+    #[test]
+    fn test_repeat_subunit_length() {
+        // (VRS 2.0, VRS 2.1) lengths.
+        let units = |seq: &[u8], start, r: &[u8], a: &[u8]| {
+            let norm = normalize(seq, start, r, a).unwrap();
+            (
+                norm.repeat_subunit_length(VrsVersion::V2_0),
+                norm.repeat_subunit_length(VrsVersion::V2_1),
+            )
+        };
+        // Substitution, and an insertion that cannot shift: literal.
+        assert_eq!(units(b"GTCAG", 2, b"C", b"T"), (None, None));
+        assert_eq!(units(b"GTCAG", 2, b"", b"AG"), (None, None));
+        // Deletion: the deleted length, whether or not it can shift.
+        assert_eq!(units(b"GTCAG", 2, b"CA", b""), (Some(2), Some(2)));
+        assert_eq!(units(b"GAAAAG", 1, b"AA", b""), (Some(2), Some(2)));
+        // Insertion into a repeat at least as long.
+        assert_eq!(units(b"GAAAAG", 1, b"", b"AA"), (Some(2), Some(1)));
+        assert_eq!(units(b"GACACG", 1, b"", b"ACAC"), (Some(4), Some(2)));
+        // Insertion longer than the repeat: its longest factor that fits.
+        assert_eq!(units(b"GAAG", 1, b"", b"AAAA"), (Some(2), Some(1)));
+        assert_eq!(units(b"GAAAG", 1, b"", b"AAAA"), (Some(2), Some(1)));
+        assert_eq!(units(b"GACG", 1, b"", b"ACACAC"), (Some(2), Some(2)));
+        // It shifts by one base, but that base does not recreate it: literal.
+        assert_eq!(units(b"GAG", 1, b"", b"AC"), (None, None));
     }
 
     #[test]
