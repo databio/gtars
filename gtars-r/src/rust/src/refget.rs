@@ -5,7 +5,10 @@ use gtars_refget::digest::{
 };
 use gtars_refget::digest::{md5, sha512t24u, AlphabetType};
 use gtars_refget::FhrMetadata;
-use gtars_refget::store::{FastaImportOptions, RefgetStore, RetrievedSequence, StorageMode};
+use gtars_refget::store::{
+    CompactOptions, ExportOptions, ExportSelection, ExportSummary, FastaImportOptions,
+    LabelTemplate, Molecule, RefgetStore, RetrievedSequence, StorageMode,
+};
 
 // =========================================================================
 // Helper macro for extracting store from external pointer
@@ -74,7 +77,9 @@ pub fn refget_store_raw(mode: &str) -> extendr_api::Result<Robj> {
     };
 
     let mut store = RefgetStore::in_memory();
-    store.set_encoding_mode(storage_mode);
+    store
+        .set_encoding_mode(storage_mode)
+        .map_err(|e| extendr_api::Error::Other(format!("Error setting encoding mode: {e:#}")))?;
     let ext_ptr = ExternalPtr::new(store);
 
     Ok(ext_ptr.into())
@@ -83,9 +88,15 @@ pub fn refget_store_raw(mode: &str) -> extendr_api::Result<Robj> {
 /// Create a disk-backed RefgetStore
 /// @export
 /// @param path Path for storing sequences and metadata
+/// @param packed Create the store with the packed layout (alpha)
 #[extendr]
-pub fn on_disk_store(path: &str) -> extendr_api::Result<Robj> {
-    match RefgetStore::on_disk(path) {
+pub fn on_disk_store(path: &str, packed: bool) -> extendr_api::Result<Robj> {
+    let store = if packed {
+        RefgetStore::on_disk_packed(path)
+    } else {
+        RefgetStore::on_disk(path)
+    };
+    match store {
         Ok(store) => {
             let ext_ptr = ExternalPtr::new(store);
             Ok(ext_ptr.into())
@@ -132,8 +143,9 @@ pub fn open_remote_store(cache_path: &str, remote_url: &str) -> extendr_api::Res
 #[extendr]
 pub fn enable_encoding_store(store_ptr: Robj) -> extendr_api::Result<()> {
     with_store!(store_ptr, store, {
-        store.enable_encoding();
-        Ok(())
+        store
+            .enable_encoding()
+            .map_err(|e| extendr_api::Error::Other(format!("Error enabling encoding: {e:#}")))
     })
 }
 
@@ -155,6 +167,7 @@ pub fn get_storage_mode_store(store_ptr: Robj) -> extendr_api::Result<String> {
         Ok(match store.storage_mode() {
             StorageMode::Raw => "raw".to_string(),
             StorageMode::Encoded => "encoded".to_string(),
+            StorageMode::Zstd => "zstd".to_string(),
         })
     })
 }
@@ -264,10 +277,23 @@ pub fn import_fasta_store(store_ptr: Robj, file_path: &str) -> extendr_api::Resu
 /// @param store_ptr External pointer to RefgetStore
 /// @param file_path Path to FASTA file
 /// @param force Whether to overwrite existing sequences/collections
+/// @param standalone_file_limit Most .seq files a standalone store may hold
+///   after the import (NULL for the default, 500,000)
 #[extendr]
-pub fn add_fasta_store(store_ptr: Robj, file_path: &str, force: bool) -> extendr_api::Result<List> {
+pub fn add_fasta_store(
+    store_ptr: Robj,
+    file_path: &str,
+    force: bool,
+    standalone_file_limit: Nullable<f64>,
+) -> extendr_api::Result<List> {
     with_store!(store_ptr, store, {
-        let opts = FastaImportOptions::new().force(force);
+        let mut opts = FastaImportOptions::new().force(force);
+        if let Nullable::NotNull(limit) = standalone_file_limit {
+            if !(limit.is_finite() && limit >= 0.0) {
+                return Err("standalone_file_limit must be a non-negative number or NULL".into());
+            }
+            opts = opts.standalone_file_limit(limit as usize);
+        }
         let result = store.add_sequence_collection_from_fasta(file_path, opts);
         result
             .map(|(metadata, was_new)| {
@@ -539,6 +565,85 @@ pub fn iter_sequences_store(store_ptr: Robj) -> extendr_api::Result<Robj> {
     })
 }
 
+/// Verify sequences against their stored digests.
+///
+/// Streams each sequence's decoded bytes through the normal decode path and
+/// recomputes its sha512t24u (and md5, when one is stored) to check that the
+/// stored bytes still hash to the digest they are stored under.
+///
+/// @param store_ptr External pointer to RefgetStore
+/// @param digests Optional character vector of sequence digests (sha512t24u
+///   or md5) to verify. NULL (the default) verifies every sequence in the
+///   store.
+/// @param jobs Worker threads. 0 (default) = auto, 1 = serial.
+/// @param check_md5 Also recompute and compare md5 when the store has one
+///   recorded (default TRUE).
+/// @return A list with n_checked, n_ok, n_failed, and failures (a data.frame
+///   with columns digest, name, alphabet, length, kind,
+///   computed_sha512t24u, stored_md5, computed_md5, error).
+/// @export
+#[extendr]
+pub fn verify_store(
+    store_ptr: Robj,
+    digests: Nullable<Vec<String>>,
+    jobs: i32,
+    check_md5: bool,
+) -> extendr_api::Result<Robj> {
+    with_store!(store_ptr, store, {
+        let digest_filter: Option<Vec<String>> = match digests {
+            Nullable::NotNull(d) => Some(d),
+            Nullable::Null => None,
+        };
+        let opts = gtars_refget::store::VerifyOptions {
+            jobs: jobs.max(0) as usize,
+            check_md5,
+        };
+        let report = store
+            .verify_sequences(digest_filter.as_deref(), &opts)
+            .map_err(|e| extendr_api::Error::Other(format!("Error verifying store: {}", e)))?;
+
+        let n = report.failures.len();
+        let mut f_digest: Vec<String> = Vec::with_capacity(n);
+        let mut f_name: Vec<String> = Vec::with_capacity(n);
+        let mut f_alphabet: Vec<String> = Vec::with_capacity(n);
+        let mut f_length: Vec<i32> = Vec::with_capacity(n);
+        let mut f_kind: Vec<String> = Vec::with_capacity(n);
+        let mut f_computed_sha512t24u: Vec<String> = Vec::with_capacity(n);
+        let mut f_stored_md5: Vec<String> = Vec::with_capacity(n);
+        let mut f_computed_md5: Vec<String> = Vec::with_capacity(n);
+        let mut f_error: Vec<String> = Vec::with_capacity(n);
+        for f in &report.failures {
+            f_digest.push(f.digest.clone());
+            f_name.push(f.name.clone());
+            f_alphabet.push(f.alphabet.to_string());
+            f_length.push(f.length as i32);
+            f_kind.push(f.kind.as_str().to_string());
+            f_computed_sha512t24u.push(f.computed_sha512t24u.clone().unwrap_or_default());
+            f_stored_md5.push(f.stored_md5.clone());
+            f_computed_md5.push(f.computed_md5.clone().unwrap_or_default());
+            f_error.push(f.error.clone().unwrap_or_default());
+        }
+
+        Ok(list!(
+            n_checked = report.n_checked as i32,
+            n_ok = report.n_ok as i32,
+            n_failed = report.n_failed as i32,
+            failures = list!(
+                digest = f_digest,
+                name = f_name,
+                alphabet = f_alphabet,
+                length = f_length,
+                kind = f_kind,
+                computed_sha512t24u = f_computed_sha512t24u,
+                stored_md5 = f_stored_md5,
+                computed_md5 = f_computed_md5,
+                error = f_error
+            )
+        )
+        .into())
+    })
+}
+
 /// Get store statistics
 /// @param store_ptr External pointer to RefgetStore
 #[extendr]
@@ -625,7 +730,10 @@ pub fn compare_store(
         store
             .compare(digest_a, digest_b)
             .map(|comparison| {
-                let digests = list!(a = comparison.digests.a, b = comparison.digests.b.unwrap_or_default());
+                let digests = list!(
+                    a = comparison.digests.a.unwrap_or_default(),
+                    b = comparison.digests.b.unwrap_or_default()
+                );
                 let attributes = list!(
                     a_only = comparison.attributes.a_only,
                     b_only = comparison.attributes.b_only,
@@ -797,61 +905,99 @@ pub fn write_store(store_ptr: Robj) -> extendr_api::Result<()> {
     })
 }
 
-/// Export sequences from a collection to FASTA
+/// Reclaim dead bytes in a packed store
 /// @param store_ptr External pointer to RefgetStore
-/// @param collection_digest Collection digest
-/// @param output_path Output FASTA file path
-/// @param sequence_names Optional vector of sequence names to export (NULL for all)
-/// @param line_width Bases per line (default 80)
+/// @param prune_unreferenced Also delete pack files no index entry points to
 #[extendr]
-pub fn export_fasta_store(
-    store_ptr: Robj,
-    collection_digest: &str,
-    output_path: &str,
-    sequence_names: Robj,
-    line_width: i32,
-) -> extendr_api::Result<()> {
+pub fn compact_store(store_ptr: Robj, prune_unreferenced: bool) -> extendr_api::Result<List> {
     with_store!(store_ptr, store, {
-        let names: Option<Vec<String>> = if sequence_names.is_null() {
-            None
-        } else {
-            Some(sequence_names.as_str_vector().unwrap_or_default().iter().map(|s| s.to_string()).collect())
-        };
-        let names_refs = names
-            .as_ref()
-            .map(|v| v.iter().map(|s| s.as_str()).collect::<Vec<&str>>());
-        let width = if line_width <= 0 {
-            None
-        } else {
-            Some(line_width as usize)
-        };
         store
-            .export_fasta(collection_digest, output_path, names_refs, width)
-            .map_err(|e| format!("Error exporting FASTA: {}", e).into())
+            .compact_with(CompactOptions { prune_unreferenced })
+            .map(|r| {
+                list!(
+                    packs_before = r.packs_before as i32,
+                    packs_after = r.packs_after as i32,
+                    bytes_reclaimed = r.bytes_reclaimed as f64,
+                    packs_pruned = r.packs_pruned as i32
+                )
+            })
+            .map_err(|e| format!("Error compacting store: {}", e).into())
     })
 }
 
-/// Export sequences by their digests to FASTA
+/// Turn the pack block cache on or off
 /// @param store_ptr External pointer to RefgetStore
-/// @param seq_digests Vector of sequence digests
-/// @param output_path Output FASTA file path
-/// @param line_width Bases per line (default 80)
+/// @param megabytes Cache size in megabytes (0 = off)
 #[extendr]
-pub fn export_fasta_by_digests_store(
-    store_ptr: Robj,
-    seq_digests: Vec<String>,
-    output_path: &str,
-    line_width: i32,
-) -> extendr_api::Result<()> {
+pub fn set_pack_cache_store(store_ptr: Robj, megabytes: i32) -> extendr_api::Result<()> {
+    if megabytes < 0 {
+        return Err(extendr_api::Error::Other("megabytes must be 0 or more".into()));
+    }
     with_store!(store_ptr, store, {
-        let digests_refs: Vec<&str> = seq_digests.iter().map(|s| s.as_str()).collect();
-        let width = if line_width <= 0 {
-            None
-        } else {
-            Some(line_width as usize)
-        };
+        store.set_pack_cache_mb(megabytes as usize);
+        Ok(())
+    })
+}
+
+fn r_str_vec(x: &Robj) -> Option<Vec<String>> {
+    if x.is_null() {
+        None
+    } else {
+        Some(x.as_str_vector().unwrap_or_default().iter().map(|s| s.to_string()).collect())
+    }
+}
+
+fn summary_list(s: &ExportSummary) -> Robj {
+    list!(
+        n_records = s.n_records as f64,
+        n_bases = s.n_bases as f64,
+        n_fallbacks = s.n_fallbacks as f64,
+        n_deduplicated = s.n_deduplicated as f64
+    )
+    .into()
+}
+
+/// Export sequences to FASTA (a file, or stdout with "-")
+/// @param store_ptr External pointer to RefgetStore
+/// @param output_path Output FASTA file path, or "-" for stdout
+/// @param collections Collection digests (NULL unless selecting collections)
+/// @param names Sequence names to keep in each collection (NULL for all)
+/// @param seq_digests Sequence digests (NULL unless selecting by digest)
+/// @param all Export every collection plus sequences in no collection
+/// @param label Label template, e.g. "{seq}", "{name}", "{col}/{name}"
+/// @param molecule NULL, "dna" or "protein"
+/// @param line_width Bases per line (0 = unwrapped, negative = default 80)
+#[extendr]
+#[allow(clippy::too_many_arguments)]
+pub fn export_fasta_store(
+    store_ptr: Robj,
+    output_path: &str,
+    collections: Robj,
+    names: Robj,
+    seq_digests: Robj,
+    all: bool,
+    label: &str,
+    molecule: Robj,
+    line_width: i32,
+) -> extendr_api::Result<Robj> {
+    let selection = ExportSelection::from_parts(
+        r_str_vec(&collections),
+        r_str_vec(&names),
+        r_str_vec(&seq_digests),
+        all,
+    )
+    .map_err(|e| e.to_string())?;
+    let molecule = r_str_vec(&molecule);
+    let opts = ExportOptions {
+        label: LabelTemplate::parse(label).map_err(|e| e.to_string())?,
+        molecule: Molecule::from_opt(molecule.as_ref().and_then(|v| v.first()).map(String::as_str))
+            .map_err(|e| e.to_string())?,
+        line_width: if line_width < 0 { 80 } else { line_width as usize },
+    };
+    with_store!(store_ptr, store, {
         store
-            .export_fasta_by_digests(digests_refs, output_path, width)
+            .export_fasta(&selection, output_path, &opts)
+            .map(|s| summary_list(&s))
             .map_err(|e| format!("Error exporting FASTA: {}", e).into())
     })
 }
@@ -860,17 +1006,21 @@ pub fn export_fasta_by_digests_store(
 /// @param store_ptr External pointer to RefgetStore
 /// @param collection_digest Sequence collection digest
 /// @param bed_file_path Path to BED file
-/// @param output_file_path Path to output FASTA file
+/// @param output_file_path Path to output FASTA file, or "-" for stdout
+/// @param label Label template; ":start-end" is appended to each label
 #[extendr]
 pub fn get_seqs_bed_file_store(
     store_ptr: Robj,
     collection_digest: &str,
     bed_file_path: &str,
     output_file_path: &str,
-) -> extendr_api::Result<()> {
+    label: &str,
+) -> extendr_api::Result<Robj> {
+    let label = LabelTemplate::parse(label).map_err(|e| e.to_string())?;
     with_store!(store_ptr, store, {
         store
-            .export_fasta_from_regions(collection_digest, bed_file_path, output_file_path)
+            .export_fasta_from_regions(collection_digest, bed_file_path, output_file_path, &label)
+            .map(|s| summary_list(&s))
             .map_err(|e| format!("Error writing sequences to file: {}", e).into())
     })
 }
@@ -1567,6 +1717,7 @@ extendr_module! {
     fn iter_collections_store;
     fn iter_sequences_store;
     fn stats_store;
+    fn verify_store;
 
     // Seqcol spec operations
     fn get_collection_level1_store;
@@ -1584,8 +1735,9 @@ extendr_module! {
     // Write/export
     fn write_store_to_directory_store;
     fn write_store;
+    fn compact_store;
+    fn set_pack_cache_store;
     fn export_fasta_store;
-    fn export_fasta_by_digests_store;
     fn get_seqs_bed_file_store;
     fn get_seqs_bed_file_to_vec_store;
     fn get_seqs_bed_file_to_df_store;

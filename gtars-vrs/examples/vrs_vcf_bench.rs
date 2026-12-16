@@ -23,7 +23,7 @@ use anyhow::{bail, Context, Result};
 use gtars_refget::store::RefgetStore;
 use gtars_vrs::{
     compute_vrs_ids_parallel_bgzf_encoded_with_sink, compute_vrs_ids_parallel_encoded,
-    compute_vrs_ids_streaming_readonly,
+    compute_vrs_ids_streaming_readonly, VrsVersion,
 };
 
 fn max_rss_mb() -> f64 {
@@ -111,14 +111,14 @@ fn main() -> Result<()> {
         let _ = writeln!(vw, "{}\t{}\t{}\t{}\t{}", r.chrom, r.pos, r.ref_allele, r.alt_allele, r.vrs_id);
     };
     let (label, n) = match mode {
-        "serial" => ("vcf_serial", compute_vrs_ids_streaming_readonly(&readonly, &name_to_digest, vcf_path, sink)?),
+        "serial" => ("vcf_serial", compute_vrs_ids_streaming_readonly(&readonly, &name_to_digest, vcf_path, VrsVersion::default(), sink)?),
         "bgzf" => (
             "vcf_bgzf_parallel",
-            compute_vrs_ids_parallel_bgzf_encoded_with_sink(&readonly, &name_to_digest, vcf_path, workers, sink)?,
+            compute_vrs_ids_parallel_bgzf_encoded_with_sink(&readonly, &name_to_digest, vcf_path, workers, VrsVersion::default(), sink)?,
         ),
         "encoded" => (
             "vcf_reader_parallel",
-            compute_vrs_ids_parallel_encoded(&readonly, &name_to_digest, vcf_path, workers, sink)?,
+            compute_vrs_ids_parallel_encoded(&readonly, &name_to_digest, vcf_path, workers, VrsVersion::default(), sink)?,
         ),
         other => bail!("unknown mode {other:?}"),
     };

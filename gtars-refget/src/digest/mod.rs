@@ -18,28 +18,31 @@ pub mod alphabet;
 pub mod auto_decompress;
 pub mod encoder;
 pub mod fasta;
+pub mod raw;
 pub mod stream;
 pub mod streaming_decoder;
 pub mod types;
 
 // Re-export commonly used items at the module level
-pub use algorithms::{canonicalize_json, md5, sha512t24u};
+pub use algorithms::{canonicalize_json, md5, sha512t24u, strip_sq_prefix, SequenceHasher};
 pub use alphabet::{
     ASCII_ALPHABET, Alphabet, AlphabetGuesser, AlphabetType, DNA_2BIT_ALPHABET, DNA_3BIT_ALPHABET,
-    DNA_IUPAC_ALPHABET, PROTEIN_ALPHABET, guess_alphabet, lookup_alphabet,
+    ALPHABET_ORDER, DNA_IUPAC_ALPHABET, INVALID_CODE, PROTEIN_ALPHABET, guess_alphabet,
+    lookup_alphabet,
 };
 pub use auto_decompress::AutoDecompressWriter;
 pub use encoder::{
-    SequenceEncoder, byte_range_for_bases, decode_string_from_bytes, decode_substring_from_bytes,
+    EncodeError, SequenceEncoder, byte_range_for_bases, decode_string_from_bytes, decode_substring_from_bytes,
     decode_substring_from_bytes_at_offset, encode_sequence,
 };
+pub use raw::Digest32;
 pub use fasta::{ParseOptions, digest_fasta_bytes, load_fasta_bytes, parse_fasta_header};
 pub use stream::FastaStreamHasher;
 pub use streaming_decoder::StreamingDecoder;
 pub use types::{
     ArrayElementComparison, AttributeComparison, CollectionLevel1, CollectionLevel2,
     CollectionNameMatch, ComparisonDigests, FaiMetadata, SeqColComparison, SeqColDigestLvl1,
-    SequenceCollection, SequenceCollectionMetadata, SequenceCollectionRecord, SequenceMetadata,
-    SequenceNameMatch, SequenceRecord,
-    digest_sequence, digest_sequence_with_description, parse_rgci_line, parse_rgsi_line,
+    SequenceCollection, SequenceCollectionMetadata, SequenceMetadata,
+    SequenceNameMatch, SequenceRecord, compare_level2_json, digest_sequence,
+    digest_sequence_with_description, parse_rgci_line, parse_rgsi_fields, parse_rgsi_line, RgsiFields,
 };

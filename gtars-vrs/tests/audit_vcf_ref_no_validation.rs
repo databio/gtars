@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::io::Cursor;
 
 use gtars_refget::store::{FastaImportOptions, RefgetStore};
+use gtars_vrs::VrsVersion;
 use gtars_vrs::{VrsResult, compute_vrs_ids_streaming_readonly_from_reader};
 
 const CHR_NAME: &str = "chrF";
@@ -80,6 +81,7 @@ fn run_one_record(
         store,
         n2d,
         Cursor::new(vcf.into_bytes()),
+        VrsVersion::V2_0,
         |r| out.push(r),
     )?;
     Ok(out)

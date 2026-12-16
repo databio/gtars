@@ -275,14 +275,14 @@ class TestRefget:
 
             temp_output_fa_path = os.path.join(temp_dir, "output.fa")
             store.export_fasta_from_regions(
-                collection_digest, temp_bed_path, temp_output_fa_path
+                collection_digest, temp_bed_path, temp_output_fa_path, label="{name}"
             )
 
             with open(temp_output_fa_path, "r") as f:
                 output_fa_content = f.read()
 
             # export_fasta_from_regions writes one record per BED region with a
-            # `>{chrom}:{start}-{end}` header (see gtars-refget export.rs, PR #259).
+            # `>{label}:{start}-{end}` header; label="{name}" gives `>{chrom}:...`.
             expected_fa_content = (
                 ">chr1:0-5\nATGCA\n>chr1:8-12\nATGC\n>chr2:0-4\nGGGG\n"
             )
@@ -398,6 +398,13 @@ class TestRefget:
         # Both should produce the same decoded sequence
         assert decoded_raw == decoded_encoded
         assert decoded_raw == "TTGGGGAA"
+
+    def test_set_encoding_mode_rejects_zstd(self):
+        """Zstd is reported but cannot be set from Python"""
+        store = RefgetStore.in_memory()
+        with pytest.raises(ValueError):
+            store.set_encoding_mode(StorageMode.Zstd)
+        assert store.storage_mode == StorageMode.Encoded
 
     def test_load_fasta_function(self):
         """Test the new load_fasta() function"""
@@ -602,58 +609,6 @@ class TestRefget:
             assert hasattr(meta, "length")
             assert hasattr(meta, "sha512t24u")
             assert hasattr(meta, "md5")
-
-    def test_export_fasta(self):
-        """Test export_fasta() exports full collection or subset"""
-        store = RefgetStore.in_memory()
-        fasta_path = "../tests/data/fasta/base.fa"
-        store.add_sequence_collection_from_fasta(fasta_path)
-
-        result = digest_fasta(fasta_path)
-        collection_digest = result.digest
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            # Export all sequences
-            output_path = os.path.join(tmpdir, "all.fa")
-            store.export_fasta(collection_digest, output_path, None, None)
-
-            with open(output_path) as f:
-                content = f.read()
-            assert ">chrX" in content
-            assert ">chr1" in content
-            assert ">chr2" in content
-
-            # Export subset
-            subset_path = os.path.join(tmpdir, "subset.fa")
-            store.export_fasta(collection_digest, subset_path, ["chr1", "chr2"], 60)
-
-            with open(subset_path) as f:
-                subset_content = f.read()
-            assert ">chrX" not in subset_content
-            assert ">chr1" in subset_content
-            assert ">chr2" in subset_content
-
-    def test_export_fasta_by_digests(self):
-        """Test export_fasta_by_digests() exports specific sequences by digest"""
-        store = RefgetStore.in_memory()
-        store.add_sequence_collection_from_fasta("../tests/data/fasta/base.fa")
-
-        # Get digests for chr1 and chr2
-        sha_chr1 = sha512t24u_digest(b"GGAA")  # chr1 sequence
-        sha_chr2 = sha512t24u_digest(b"GCGC")  # chr2 sequence
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            output_path = os.path.join(tmpdir, "by_digest.fa")
-            store.export_fasta_by_digests([sha_chr1, sha_chr2], output_path, None)
-
-            with open(output_path) as f:
-                content = f.read()
-
-            # Should contain chr1 and chr2 sequences
-            assert "GGAA" in content
-            assert "GCGC" in content
-            # chrX sequence should not be present
-            assert "TTGGGGAA" not in content
 
     def test_sequence_collection_write_fasta(self):
         """Test SequenceCollection.write_fasta() method"""
@@ -1083,6 +1038,25 @@ def test_fhr_metadata_spec_fields():
     assert "seqcol_digest" not in d
 
 
+def test_fhr_metadata_schema_version_and_nested_fields():
+    """schemaVersion may be a number (FHR 1) or string (FHR 2.x); nested unknown keys survive."""
+    from gtars.refget import FhrMetadata
+
+    author = {"name": "Jane Doe", "uri": "https://orcid.org/0000-0000-0000-0000", "nameType": "Personal"}
+    base = {
+        "genome": "Example",
+        "version": "1.0",
+        "metadataAuthor": [author],
+        "vitalStats": {"N50": 100, "N90": 16, "gcContent": 37.5},
+    }
+    for sv in ["2.0", 1, 1.0]:
+        d = FhrMetadata(schemaVersion=sv, **base).to_dict()
+        assert d["schemaVersion"] == sv
+        assert type(d["schemaVersion"]) is type(sv)
+        assert d["metadataAuthor"] == [author]
+        assert d["vitalStats"] == base["vitalStats"]
+
+
 def test_add_sequence_collection_basic():
     """Test adding a pre-built SequenceCollection to a store."""
     fasta_path = "../tests/data/fasta/base.fa"
@@ -1350,3 +1324,80 @@ def test_remote_store_lookups_load_deferred_index(tmp_path):
         assert store.get_sequence_metadata(sha512t24u_digest("GGCC")).length == 4
     finally:
         server.kill()
+
+
+def _build_verify_test_store(tmp_path):
+    """Small on-disk store with two sequences, for the verify() tests below."""
+    fasta = tmp_path / "genome.fa"
+    fasta.write_text(">chr1\nACGTACGTACGTACGT\n>chr2\nGGGGCCCCTTTTAAAA\n")
+    store_path = tmp_path / "store"
+    store = RefgetStore.on_disk(str(store_path))
+    store.add_sequence_collection_from_fasta(str(fasta))
+    store.write()
+    return store_path
+
+
+def test_verify_clean_store(tmp_path):
+    """A freshly-built store must verify with zero failures."""
+    store_path = _build_verify_test_store(tmp_path)
+    store = RefgetStore.open_local(str(store_path))
+
+    report = store.verify()
+
+    assert report.ok is True
+    assert bool(report) is True
+    assert report.n_failed == 0
+    assert report.n_checked == 2
+    assert report.n_ok == 2
+    assert report.failures == []
+
+
+def test_verify_detects_corrupted_sequence(tmp_path):
+    """Flipping a byte in one .seq file must surface exactly that digest."""
+    import glob
+    import os
+
+    store_path = _build_verify_test_store(tmp_path)
+
+    seq_files = glob.glob(str(store_path / "sequences" / "**" / "*.seq"), recursive=True)
+    assert len(seq_files) == 2
+    seq_path = seq_files[0]
+    # The store names each .seq file after its own sha512t24u digest.
+    target_digest = os.path.splitext(os.path.basename(seq_path))[0]
+
+    with open(seq_path, "r+b") as f:
+        data = bytearray(f.read())
+        data[0] ^= 0xFF
+        f.seek(0)
+        f.write(data)
+
+    reopened = RefgetStore.open_local(str(store_path))
+    report = reopened.verify()
+
+    assert report.ok is False
+    assert report.n_checked == 2
+    assert report.n_failed == 1
+    assert len(report.failures) == 1
+    failure = report.failures[0]
+    assert failure.digest == target_digest
+    assert failure.kind == "digest_mismatch"
+
+
+def test_verify_digests_subset_limits_n_checked(tmp_path):
+    """Passing `digests=` restricts verification to just those sequences."""
+    store_path = _build_verify_test_store(tmp_path)
+    store = RefgetStore.open_local(str(store_path))
+
+    seqs = store.list_sequences()
+    one_digest = seqs[0].sha512t24u
+
+    report = store.verify(digests=[one_digest])
+
+    assert report.n_checked == 1
+    assert report.n_failed == 0
+
+    with pytest.raises(KeyError):
+        store.verify(digests=["not-a-real-digest"])
+
+    with pytest.raises(ValueError):
+        store.verify(digests=[one_digest], collection="whatever")

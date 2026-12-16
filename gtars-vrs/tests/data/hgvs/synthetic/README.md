@@ -3,8 +3,7 @@
 A self-contained, hand-designed HGVS test set built on a synthetic genome
 and a synthetic transcript table. Used by:
 
-- `gtars-vrs/tests/test_hgvs_synthetic.rs` — layer 1 (VRS round-trip
-  self-consistency) + layer 2 (coordinate transformation correctness)
+- `gtars-vrs/tests/test_hgvs_synthetic.rs` — layer 1 (VRS IDs) + layer 2 (coordinate transformation correctness)
 - `gtars-vrs/tests/test_hgvs_synthetic_equiv.rs` — layer 3
   (N-way equivalence groups; see *Equivalence groups* below)
 - `gtars-reftx/tests/test_synthetic_mapper.rs` — layer 2 only
@@ -15,7 +14,7 @@ and a synthetic transcript table. Used by:
 generator and re-run:
 
 ```
-PYTHONPATH=gtars-python/py_src python3 generate.py
+uv run --with ga4gh.vrs==2.3.3 --with bioutils generate.py
 ```
 
 `generate.py --check` regenerates to a tmpdir and diffs against the
@@ -69,16 +68,15 @@ For minus-strand `NM_synth_rev` with exons `[(5001,5100),(5301,5450),(5701,5850)
 
 ## Two-layer test design
 
-**Layer 1 — VRS round-trip self-consistency.** For each non-error case,
+**Layer 1 — VRS IDs.** For each non-error case,
 the test computes a VRS ID two ways:
 
 1. HGVS path: `gtars_vrs::hgvs::hgvs_str_to_vrs_id`
 2. VCF path: `(chrom, pos, ref, alt)` → normalize → digest
 
 Equality demonstrates the HGVS bridge agrees with the canonical VCF→VRS
-pipeline. `expected_vrs_id` in `cases.tsv` is the precomputed VCF-path
-result. **Layer 1 is a self-consistency check, not an independent
-oracle** — both paths share the same Rust normalize+digest code.
+pipeline. The two share the same Rust normalize+digest code, so both must
+also equal `expected_vrs_id` in `cases.tsv`, which vrs-python computed.
 
 **Layer 2 — coordinate transformation correctness.** For each non-genomic
 case (`c.` / `n.`), the *generator* records `expected_pos` by walking the
@@ -126,8 +124,7 @@ Each group asserts: every member's HGVS→VRS (or VCF→VRS) computation
 yields the same VRS ID, and that ID equals `expected_vrs_id`.
 
 `expected_vrs_id` is computed once per group **at fixture-generation time**
-via the canonical VCF→VRS path (`gtars.vrs.normalize_allele` +
-`gtars.vrs.vrs_id`). The harness does NOT recompute the canonical VRS ID —
+by vrs-python. The harness does NOT recompute the canonical VRS ID —
 that would re-use the very logic under test. The harness merely runs each
 member through its respective bridge entry point and compares.
 
@@ -161,8 +158,8 @@ this invariant; drift between the two files trips a sanity check.
 ### Regeneration
 
 ```
-PYTHONPATH=gtars-python/py_src python3 generate.py            # rewrites both TSVs
-PYTHONPATH=gtars-python/py_src python3 generate.py --check    # diff against committed
+uv run --with ga4gh.vrs==2.3.3 --with bioutils generate.py            # rewrites both
+uv run --with ga4gh.vrs==2.3.3 --with bioutils generate.py --check    # diff against committed
 ```
 
 `--check` validates both `cases.tsv` and `equivalence_groups.tsv`.
@@ -198,11 +195,8 @@ turns layer-2 of the synthetic test set into a tautology and silently
 masks real bugs. If you find yourself wanting to import a Rust helper
 to "avoid duplication" -- STOP. Duplication is the entire point.
 
-Layer-1 VRS-ID generation MAY use the gtars PyO3 module because layer 1
-is documented as a self-consistency check, not an independent oracle.
-The same exemption applies to layer-3 `expected_vrs_id` in
-`equivalence_groups.tsv`: it is computed via the canonical VCF→VRS path
-in the generator, never recomputed in the harness.
+Expected VRS IDs come from vrs-python, never from gtars, so that they are an
+independent check too.
 ```
 
 This docstring header is duplicated verbatim in `generate.py` and a CI

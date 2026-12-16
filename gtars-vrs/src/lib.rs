@@ -5,7 +5,7 @@
 //!
 //! - VRS data models (Allele, SequenceLocation, etc.)
 //! - VRS digest computation (canonical JSON serialization + SHA-512/24u)
-//! - Allele normalization (port of bioutils `normalize()`)
+//! - Allele normalization (bioutils `normalize()` plus the choice of VRS state)
 //! - VCF batch processing (parse VCF → compute VRS IDs)
 
 pub mod digest;
@@ -25,7 +25,7 @@ pub mod vcf;
 #[cfg(feature = "filesystem")]
 pub mod rgvcf_input;
 
-pub use models::{Allele, AlleleState, SequenceLocation, SequenceReference};
+pub use models::{Allele, AlleleState, SequenceLocation, SequenceReference, VrsVersion};
 pub use digest::{allele_digest, allele_identifier, sequence_location_digest};
 pub use normalize::normalize;
 // Readonly HGVS->VRS entries are WASM-safe; the mutable `&mut RefgetStore`

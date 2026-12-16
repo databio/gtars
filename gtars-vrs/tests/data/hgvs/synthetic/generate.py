@@ -12,8 +12,8 @@ turns layer-2 of the synthetic test set into a tautology and silently
 masks real bugs. If you find yourself wanting to import a Rust helper
 to "avoid duplication" -- STOP. Duplication is the entire point.
 
-Layer-1 VRS-ID generation MAY use the gtars PyO3 module because layer 1
-is documented as a self-consistency check, not an independent oracle.
+Expected VRS IDs come from vrs-python, never from gtars, so that they are an
+independent check too.
 ============================================================================
 
 Outputs (in --out-dir, default = this script's dir):
@@ -24,8 +24,8 @@ Outputs (in --out-dir, default = this script's dir):
   cases.tsv                    (the test corpus)
 
 Run:
-    python3 generate.py            # regenerate fixtures
-    python3 generate.py --check    # regenerate to tmpdir, diff against checked-in
+    uv run --with ga4gh.vrs==2.3.3 --with bioutils generate.py            # regenerate fixtures
+    uv run --with ga4gh.vrs==2.3.3 --with bioutils generate.py --check    # diff against checked-in
 """
 from __future__ import annotations
 
@@ -345,26 +345,50 @@ def get_genomic_ref(genome: bytes, g_pos_1based: int, length: int) -> bytes:
 # cdot JSON emission
 # ---------------------------------------------------------------------------
 
+CDOT_BUILD = "synthetic"
+
+
 def emit_cdot(path: Path) -> None:
     """Write a minimal cdot 0.2.x-shaped JSON document.
 
+    Matches real cdot files: per-build coordinates live under
+    `transcripts.<id>.genome_builds.<build>`, strand is "+"/"-", and each
+    exon is `[alt_start, alt_end, exon_ordinal, tx_start, tx_end, gap]`.
+
     Our internal `Tx` table stores exons and CDS as 1-based inclusive
-    (s, e) tuples. cdot / gtars-reftx use 0-based half-open intervals,
-    so we convert here: 1-based inclusive [s, e] -> 0-based half-open
-    [s-1, e].
+    (s, e) tuples. cdot genomic coords are 0-based half-open, so we convert
+    here: 1-based inclusive [s, e] -> 0-based half-open [s-1, e]. cdot
+    transcript coords (tx_start, tx_end) are 1-based inclusive.
     """
     transcripts = {}
     for tx in TRANSCRIPTS:
+        # Exon ordinals and transcript coords run 5'->3' along the transcript.
+        tx_order = tx.exons if tx.strand > 0 else list(reversed(tx.exons))
+        tx_coords = {}
+        pos = 1
+        for ordinal, (s, e) in enumerate(tx_order):
+            length = e - s + 1
+            tx_coords[(s, e)] = (ordinal, pos, pos + length - 1)
+            pos += length
+        exons = [[s - 1, e, *tx_coords[(s, e)], None] for (s, e) in tx.exons]
+        build = {
+            "contig": CHROM_NAME,
+            "strand": "+" if tx.strand > 0 else "-",
+            "exons": exons,
+        }
+        if tx.cds:
+            build["cds_start"] = tx.cds[0] - 1
+            build["cds_end"] = tx.cds[1]
         transcripts[tx.accession] = {
             "id": tx.accession,
             "gene_name": tx.accession.replace("NM_", "GENE_").replace("NR_", "GENE_"),
-            "contig": CHROM_NAME,
-            "strand": tx.strand,  # cdot uses +1/-1 ints (per gtars-reftx loader)
-            "cds_start": (tx.cds[0] - 1) if tx.cds else None,
-            "cds_end": tx.cds[1] if tx.cds else None,
-            "exons": [[s - 1, e] for (s, e) in tx.exons],
+            "genome_builds": {CDOT_BUILD: build},
         }
-    doc = {"transcripts": transcripts}
+    doc = {
+        "cdot_version": "0.2.x-synthetic",
+        "genome_builds": [CDOT_BUILD],
+        "transcripts": transcripts,
+    }
     path.write_text(json.dumps(doc, indent=2, sort_keys=True))
 
 
@@ -405,69 +429,34 @@ def emit_refget_collection(path: Path, seq: bytes) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Optional: import gtars for layer-1 expected VRS IDs
+# Expected VRS IDs, from vrs-python
 # ---------------------------------------------------------------------------
 
-def _try_import_gtars():
-    try:
-        from gtars.vrs import vrs_id  # noqa: F401
-        from gtars.refget import RefgetStore  # noqa: F401
-        return True
-    except Exception:
-        return False
+class _GenomeProxy:
+    """The lookups vrs-python's normalizer makes, for the synthetic genome."""
+
+    def __init__(self, genome: bytes):
+        self.seq = genome.decode("ascii")
+
+    def get_sequence(self, identifier, start=None, end=None):
+        return self.seq[start:end]
+
+    def get_metadata(self, identifier):
+        return {"length": len(self.seq), "aliases": []}
 
 
-def compute_vrs_ids_for_cases(cases: list["Case"], fasta_path: Path) -> dict[str, str]:
-    """For each non-error case, compute the VRS ID using gtars.
+def vrs_python_id(genome: bytes, pos: int, ref: str, alt: str) -> str:
+    """VRS ID of a 1-based VCF-style (pos, ref, alt); ref or alt may be empty."""
+    from ga4gh.core import ga4gh_identify
+    from ga4gh.vrs import models, normalize
 
-    Returns a dict {case_id: vrs_id_or_empty}. If gtars cannot be imported,
-    raises -- per the plan, no silent skipping.
-    """
-    try:
-        from gtars.refget import RefgetStore
-        from gtars.vrs import vrs_id, normalize_allele
-    except Exception as e:
-        raise RuntimeError(
-            "gtars PyO3 module not importable; cannot compute layer-1 expected "
-            "VRS IDs. Install with `pip install -e gtars-python/` or run via "
-            "PYTHONPATH=gtars-python/py_src.\n"
-            f"Underlying error: {e}"
-        )
-
-    store = RefgetStore.in_memory()
-    store.disable_encoding()
-    store.set_quiet(True)
-    store.add_sequence_collection_from_fasta(str(fasta_path))
-    # Find the seq digest for our chromosome.
-    # Use digest_sequence on the in-memory FASTA contents to be safe.
-    from gtars.refget import digest_sequence
-    seq_bytes = fasta_path.read_bytes()
-    # Reconstruct the raw sequence (strip headers / newlines).
-    raw = bytearray()
-    for line in seq_bytes.splitlines():
-        if line.startswith(b">"):
-            continue
-        raw.extend(line)
-    rec = digest_sequence(bytes(raw), name=CHROM_NAME)
-    sha = rec.metadata.sha512t24u
-    sq = "SQ." + sha
-
-    result = {}
-    for case in cases:
-        if case.expected_error or not case.expected_chrom:
-            result[case.case_id] = ""
-            continue
-        # Normalize then digest. Use the same path the bridge uses.
-        ref_str = case.expected_ref or ""
-        alt_str = case.expected_alt or ""
-        # 0-based interbase start
-        start_ib = case.expected_pos - 1  # case.expected_pos is 1-based
-        # For a sub/identity, the VCF-equivalent reference span is len(ref_str).
-        # For an ins (ref empty), span is 0; for del (alt empty), span is len(ref).
-        # We let normalize handle the rest.
-        norm = normalize_allele(bytes(raw).decode("ascii"), start_ib, ref_str, alt_str)
-        result[case.case_id] = vrs_id(sq, norm["start"], norm["end"], norm["allele"])
-    return result
+    allele = models.Allele(
+        location=models.SequenceLocation(
+            sequenceReference=models.SequenceReference(
+                refgetAccession="SQ." + sha512t24u(genome)),
+            start=pos - 1, end=pos - 1 + len(ref)),
+        state=models.LiteralSequenceExpression(sequence=alt))
+    return ga4gh_identify(normalize(allele, data_proxy=_GenomeProxy(genome)))
 
 
 # ---------------------------------------------------------------------------
@@ -1424,33 +1413,13 @@ def _build_equiv_groups_from_picks(genome: bytes) -> list[EquivGroup]:
     return groups
 
 
-def _compute_equiv_vrs_id(group: EquivGroup, fasta_path: Path) -> str:
-    """Compute the canonical VRS ID for a group via the SAME path that
-    populates `expected_vrs_id` in cases.tsv (gtars normalize+digest)."""
-    from gtars.refget import RefgetStore, digest_sequence
-    from gtars.vrs import vrs_id, normalize_allele
-
-    seq_bytes = fasta_path.read_bytes()
-    raw = bytearray()
-    for line in seq_bytes.splitlines():
-        if line.startswith(b">"):
-            continue
-        raw.extend(line)
-    rec = digest_sequence(bytes(raw), name=CHROM_NAME)
-    sq = "SQ." + rec.metadata.sha512t24u
-    start_ib = group.pos - 1
-    norm = normalize_allele(bytes(raw).decode("ascii"), start_ib, group.ref, group.alt)
-    return vrs_id(sq, norm["start"], norm["end"], norm["allele"])
-
-
-def generate_equivalence_groups(genome: bytes, fasta_path: Path,
-                                with_vrs: bool = True) -> list[EquivGroup]:
+def generate_equivalence_groups(genome: bytes, with_vrs: bool = True) -> list[EquivGroup]:
     groups = _build_equiv_groups_from_picks(genome)
     # Sort for deterministic output.
     groups.sort(key=lambda g: g.group_id)
     if with_vrs:
         for g in groups:
-            g.expected_vrs_id = _compute_equiv_vrs_id(g, fasta_path)
+            g.expected_vrs_id = vrs_python_id(genome, g.pos, g.ref, g.alt)
     return groups
 
 
@@ -1484,19 +1453,18 @@ def regenerate(out_dir: Path, *, with_vrs: bool = True) -> None:
     emit_refget_collection(out_dir / "refget_collection.json", seq)
     cases = generate_cases(seq)
     if with_vrs:
-        vrs_ids = compute_vrs_ids_for_cases(cases, out_dir / "synthetic.fa")
         for c in cases:
-            c.expected_vrs_id = vrs_ids.get(c.case_id, "")
+            if c.expected_chrom and not c.expected_error:
+                c.expected_vrs_id = vrs_python_id(
+                    seq, c.expected_pos, c.expected_ref or "", c.expected_alt or "")
     emit_cases_tsv(out_dir / "cases.tsv", cases)
 
     # Equivalence groups (plan 12). Built from a curated subset of biological
     # tuples; each group asserts that all member representations collapse to
-    # the same VRS ID. expected_vrs_id is computed via the same VCF→VRS path
-    # used for cases.tsv, never re-derived in the harness.
+    # the same VRS ID, the one vrs-python computes.
     # Output goes to fixtures/ alongside other test corpora.
-    groups = generate_equivalence_groups(seq, out_dir / "synthetic.fa",
-                                         with_vrs=with_vrs)
-    fixtures_dir = out_dir.parent.parent / "fixtures"
+    groups = generate_equivalence_groups(seq, with_vrs=with_vrs)
+    fixtures_dir = out_dir.parent.parent.parent / "fixtures"
     fixtures_dir.mkdir(parents=True, exist_ok=True)
     emit_equivalence_groups_json(fixtures_dir / "equivalence_groups.json", groups)
 
@@ -1527,7 +1495,7 @@ def main(argv: list[str]) -> int:
             tmp_synthetic.mkdir(parents=True, exist_ok=True)
             regenerate(tmp_synthetic, with_vrs=not args.no_vrs)
             committed = Path(__file__).resolve().parent
-            fixtures_committed = committed.parent.parent / "fixtures"
+            fixtures_committed = committed.parent.parent.parent / "fixtures"
             # Check synthetic files
             synthetic_names = ["synthetic.fa", "synthetic.fa.fai",
                                "synthetic_transcripts.json", "refget_collection.json",

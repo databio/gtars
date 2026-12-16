@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use gtars_refget::store::{ReadonlyRefgetStore, RefgetStore};
+use gtars_vrs::VrsVersion;
 use gtars_vrs::vcf::{
     compute_vrs_ids_parallel_bgzf_encoded_with_sink, compute_vrs_ids_parallel_encoded,
     parse_vcf_record,
@@ -149,10 +150,10 @@ fn main() {
     };
     let t1 = Instant::now();
     let count = if use_bgzf {
-        compute_vrs_ids_parallel_bgzf_encoded_with_sink(&store, &needed, vcf_path, threads, on_result)
+        compute_vrs_ids_parallel_bgzf_encoded_with_sink(&store, &needed, vcf_path, threads, VrsVersion::V2_0, on_result)
             .expect("compute_vrs_ids_parallel_bgzf_encoded_with_sink")
     } else {
-        compute_vrs_ids_parallel_encoded(&store, &needed, vcf_path, threads, on_result)
+        compute_vrs_ids_parallel_encoded(&store, &needed, vcf_path, threads, VrsVersion::V2_0, on_result)
             .expect("compute_vrs_ids_parallel_encoded")
     };
     let secs = t1.elapsed().as_secs_f64();

@@ -95,7 +95,7 @@ pub struct TxStore {
     record_count: u64,
     index_offset: u64,
     mane_index_offset: u64,
-    /// Pre-decoded transcript cache (populated during into_readonly).
+    /// Decoded transcript cache (populated by `ensure_decoded*`).
     decoded_cache: HashMap<u64, Transcript>,
 }
 
@@ -226,21 +226,12 @@ impl TxStore {
     }
 
     /// Convert to immutable store for concurrent access (mmap-backed).
-    pub fn into_readonly(mut self) -> ReadonlyTxStore {
-        if self.record_count < 500_000 && self.decoded_cache.is_empty() {
-            let _ = self.ensure_decoded_where(|_| true);
-        }
-        self.build_readonly()
-    }
-
-    /// Convert to immutable store with lazy decoding (mmap-backed).
-    pub fn into_readonly_lazy(self) -> ReadonlyTxStore {
-        self.build_readonly()
-    }
-
-    /// Build the readonly store from the mmap WITHOUT copying the bytes
-    /// (zero-copy): the `TxBytes::Mmap` moves directly into the readonly store.
-    fn build_readonly(self) -> ReadonlyTxStore {
+    ///
+    /// Zero-copy: the `TxBytes::Mmap` moves directly into the readonly store.
+    /// Records are decoded on lookup; only transcripts the caller asked for
+    /// with [`ensure_decoded`](Self::ensure_decoded) or
+    /// [`ensure_decoded_where`](Self::ensure_decoded_where) are cached.
+    pub fn into_readonly(self) -> ReadonlyTxStore {
         ReadonlyTxStore::from_parts(
             self.bytes,
             self.record_count,

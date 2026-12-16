@@ -18,6 +18,7 @@ use anyhow::{Context, Result};
 use gtars_refget::store::ReadonlyRefgetStore;
 
 use crate::digest::DigestWriter;
+use crate::models::VrsVersion;
 use crate::normalize::{RefView, normalize_ref, ref_view_for as ref_view_for_inner};
 
 /// Build a [`RefView`] over a resident sequence's bytes (thin `anyhow` wrapper
@@ -127,6 +128,7 @@ pub fn compute_vrs_ids_streaming_readonly_from_reader<R: BufRead>(
     store: &ReadonlyRefgetStore,
     name_to_digest: &HashMap<String, String>,
     mut reader: R,
+    version: VrsVersion,
     mut on_result: impl FnMut(VrsResult),
 ) -> Result<usize> {
     let chrom_accessions: HashMap<String, String> = name_to_digest
@@ -134,7 +136,7 @@ pub fn compute_vrs_ids_streaming_readonly_from_reader<R: BufRead>(
         .map(|(name, digest)| (name.clone(), format!("SQ.{}", digest)))
         .collect();
 
-    let mut digest_writer = DigestWriter::new();
+    let mut digest_writer = DigestWriter::new(version);
     let mut line_buf = String::new();
     let mut count = 0;
 
@@ -161,18 +163,13 @@ pub fn compute_vrs_ids_streaming_readonly_from_reader<R: BufRead>(
         for alt in rec.real_alts() {
             let norm = normalize_ref(&view, pos, ref_allele.as_bytes(), alt.as_bytes())
                 .context(format!("Failed to normalize variant at {}:{}", chrom, pos + 1))?;
-            let norm_seq = std::str::from_utf8(&norm.allele).context(format!(
-                "Normalized allele is not valid UTF-8 at {}:{}",
-                chrom,
-                pos + 1
-            ))?;
-
-            let vrs_id = digest_writer.allele_identifier_literal(
-                seq_accession,
-                norm.start,
-                norm.end,
-                norm_seq,
-            );
+            let vrs_id = digest_writer
+                .normalized_allele_identifier(seq_accession, &norm)
+                .context(format!(
+                    "Normalized allele is not valid UTF-8 at {}:{}",
+                    chrom,
+                    pos + 1
+                ))?;
 
             on_result(VrsResult {
                 chrom: chrom.to_string(),

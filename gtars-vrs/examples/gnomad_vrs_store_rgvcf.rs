@@ -113,6 +113,7 @@ fn main() -> Result<()> {
         &name_to_digest,
         rgvcf_path,
         effective_workers,
+        gtars_vrs::VrsVersion::default(),
         |r| {
             let _ = writeln!(
                 vw,

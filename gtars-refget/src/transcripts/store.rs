@@ -101,6 +101,27 @@ impl TxBytes {
         }
     }
 
+    /// Run `f` over the `len` bytes at `offset`, or return `None` if out of
+    /// bounds.
+    ///
+    /// For `InMemory`/`Mmap` `f` borrows the bytes in place (no copy); for
+    /// `Pread` it sees the buffer of one positioned read.
+    #[inline]
+    pub(crate) fn with_slice<R>(
+        &self,
+        offset: usize,
+        len: usize,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Option<R> {
+        match self {
+            TxBytes::InMemory(buf) => buf.get(offset..offset.checked_add(len)?).map(f),
+            #[cfg(feature = "filesystem")]
+            TxBytes::Mmap(mmap) => mmap.get(offset..offset.checked_add(len)?).map(f),
+            #[cfg(feature = "filesystem")]
+            TxBytes::Pread(p) => p.read_at(offset, len).map(|buf| f(&buf)),
+        }
+    }
+
     /// Read a little-endian `u64` at `offset` (the hot index-probe path), or
     /// `None` if out of bounds. Avoids a heap allocation for `InMemory`/`Mmap`.
     #[inline]
@@ -195,8 +216,8 @@ impl ReadonlyTxStore {
     /// Wraps the bytes in `TxBytes::InMemory`, runs the same MAGIC/header parse
     /// as the native path, then serves lookups from the owned buffer. Uses NO
     /// `std::fs` and NO `memmap2`, so it builds on `wasm32-unknown-unknown` and
-    /// is the only backend when `filesystem` is disabled. Small stores are
-    /// pre-decoded (per the native heuristic) so lookups never re-touch bytes.
+    /// is the only backend when `filesystem` is disabled. Records are decoded
+    /// on lookup; nothing is decoded at open.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
         let buf = TxBytes::InMemory(Arc::new(bytes));
         Self::from_byte_source(buf)
@@ -205,26 +226,22 @@ impl ReadonlyTxStore {
     /// Construct from any [`TxBytes`] backend after header validation.
     ///
     /// Shared by `from_bytes` (in-memory) and the native mmap/pread
-    /// constructors. Pre-decodes a small store into the transcript cache using
-    /// the same `record_count < 500_000` heuristic the native `into_readonly`
-    /// used, so the in-memory/wasm case never re-touches the buffer on lookup.
+    /// constructors. The transcript cache starts empty: each lookup decodes
+    /// only the record it needs.
     pub(crate) fn from_byte_source(bytes: TxBytes) -> Result<Self> {
         let header = parse_header(&bytes)?;
-        let mut store = Self {
+        Ok(Self {
             bytes,
             record_count: header.record_count,
             index_offset: header.index_offset,
             mane_index_offset: header.mane_index_offset,
             transcript_cache: HashMap::new(),
-        };
-        if store.record_count < 500_000 {
-            store.predecode_all();
-        }
-        Ok(store)
+        })
     }
 
-    /// Construct from a [`TxBytes`] backend with header fields and a
-    /// pre-decoded cache already supplied (native `into_readonly` path).
+    /// Construct from a [`TxBytes`] backend with header fields and the cache
+    /// the caller decoded with `TxStore::ensure_decoded*` (native
+    /// `into_readonly` path).
     #[cfg(feature = "filesystem")]
     pub(crate) fn from_parts(
         bytes: TxBytes,
@@ -239,26 +256,6 @@ impl ReadonlyTxStore {
             index_offset,
             mane_index_offset,
             transcript_cache,
-        }
-    }
-
-    /// Pre-decode every record into the transcript cache (small-store path).
-    fn predecode_all(&mut self) {
-        let idx_start = self.index_offset as usize;
-        for i in 0..self.record_count as usize {
-            let entry_offset = idx_start + i * INDEX_ENTRY_SIZE;
-            let hash = match self.bytes.read_u64_le(entry_offset) {
-                Some(h) => h,
-                None => break,
-            };
-            let record_offset = match self.bytes.read_u64_le(entry_offset + 8) {
-                Some(o) => o as usize,
-                None => break,
-            };
-            let next_bound = self.index_offset as usize;
-            if let Some(tx) = read_record(&self.bytes, record_offset, next_bound) {
-                self.transcript_cache.insert(hash, tx);
-            }
         }
     }
 
@@ -380,12 +377,23 @@ impl ReadonlyTxStore {
     }
 }
 
+/// First positioned-read window for one record on the `Pread` backend.
+///
+/// A record is two short strings, 38 fixed bytes and 8 bytes per exon, so
+/// almost every record fits. A larger one grows the window 8x per retry; the
+/// largest possible record (about 525 KB: two 255-byte strings plus 65,535
+/// exons) fits by the fourth read.
+#[cfg(feature = "filesystem")]
+const FIRST_RECORD_WINDOW: usize = 4096;
+
 /// Read a record from the byte source at the given byte offset.
 ///
-/// The record length is not stored, so a bounded window is read up to
-/// `record_bound` (the start of the index region) — a record read never spills
-/// into the index. For `InMemory`/`Mmap` this is a slice; for `Pread` it is one
-/// positioned read of the bounded window.
+/// The record length is not stored, so a record never reads past
+/// `record_bound` (the start of the index region). For `InMemory`/`Mmap` the
+/// record is parsed in place from the borrowed bytes, with no copy. For `Pread`
+/// a small window is read and grown only when the record does not fit, so a
+/// record read costs about one record's worth of bytes, not the rest of the
+/// file.
 pub(crate) fn read_record(
     bytes: &TxBytes,
     offset: usize,
@@ -394,9 +402,31 @@ pub(crate) fn read_record(
     if offset > record_bound {
         return None;
     }
-    let window = record_bound - offset;
-    let data = bytes.read_at(offset, window)?;
-    let data = data.as_slice();
+    let full = record_bound - offset;
+
+    #[cfg(feature = "filesystem")]
+    if let TxBytes::Pread(_) = bytes {
+        let mut window = full.min(FIRST_RECORD_WINDOW);
+        loop {
+            let data = bytes.read_at(offset, window)?;
+            // A window that cuts the record short fails one of the bounded
+            // `get`s in `parse_record`, so a short window can only give `None`.
+            if let Some(tx) = parse_record(&data) {
+                return Some(tx);
+            }
+            if window >= full {
+                return None;
+            }
+            window = (window * 8).min(full);
+        }
+    }
+
+    bytes.with_slice(offset, full, parse_record)?
+}
+
+/// Parse one record from the start of `data`. `None` if `data` ends before the
+/// record does or the record is malformed.
+fn parse_record(data: &[u8]) -> Option<Transcript> {
     let mut pos = 0;
 
     let acc_len = *data.get(pos)? as usize;
@@ -766,6 +796,39 @@ mod tests {
         // Non-MANE / missing genes.
         assert!(store.lookup_mane("OTHER").is_none());
         assert!(store.lookup_mane("MISSING").is_none());
+    }
+
+    /// A 2,000-exon record (about 16 KB), larger than the first read window.
+    fn many_exon_transcript() -> Transcript {
+        Transcript {
+            accession: "NM_BIG.1".to_string(),
+            gene: "BIG".to_string(),
+            chrom_digest: [2u8; 24],
+            strand: Strand::Reverse,
+            cds_start: Some(15),
+            cds_end: Some(19_990),
+            exons: (0..2000u32)
+                .map(|i| Exon { start: i * 10, end: i * 10 + 5 })
+                .collect(),
+            mane: Default::default(),
+        }
+    }
+
+    /// Every record read through the windowed `Pread` path (so also the last
+    /// one before the index, and one that outgrows the first window) equals
+    /// the full in-memory decode.
+    #[cfg(feature = "filesystem")]
+    #[test]
+    fn test_pread_record_matches_full_decode() {
+        let bytes = build_reftx_bytes_ok(&[sample_transcript(), many_exon_transcript()]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.reftx");
+        std::fs::write(&path, &bytes).unwrap();
+        let pread = ReadonlyTxStore::open_pread(&path).unwrap();
+        let full = ReadonlyTxStore::from_bytes(bytes).unwrap();
+        for acc in ["NM_004333.6", "NM_BIG.1"] {
+            assert_eq!(*pread.lookup(acc).unwrap(), *full.lookup(acc).unwrap(), "{acc}");
+        }
     }
 
     #[test]

@@ -30,6 +30,7 @@ use gtars_refget::store::{ReadonlyRefgetStore, RefgetStore};
 use gtars_rgvcf::{EncodeStats, Record as RgvcfRecord, RgvcfReader};
 
 use crate::digest::DigestWriter;
+use crate::models::VrsVersion;
 use crate::normalize::{normalize_ref, ref_view_for, RefSeq, RefView};
 use crate::vcf::build_name_to_digest;
 
@@ -55,11 +56,14 @@ pub struct VrsRow {
 ///   sentinel are skipped;
 /// - `name_to_digest` maps each rgvcf chromosome name to the raw
 ///   base64url seq_digest in `store`.
+///
+/// The identifiers follow the rules of `version`.
 pub fn compute_vrs_ids_from_rgvcf_with_sink<F>(
     store: &ReadonlyRefgetStore,
     name_to_digest: &HashMap<String, String>,
     rgvcf_path: &str,
     num_workers: usize,
+    version: VrsVersion,
     mut on_result: F,
 ) -> Result<usize>
 where
@@ -191,7 +195,7 @@ where
         for _ in 0..effective_workers {
             let tx_w = tx.clone();
             handles.push(scope.spawn(move || -> Result<()> {
-                let mut dw = DigestWriter::new();
+                let mut dw = DigestWriter::new(version);
                 let mut batch: Vec<VrsRow> = Vec::with_capacity(BATCH);
                 loop {
                     let i = idx_ref.fetch_add(1, Ordering::Relaxed);
@@ -224,16 +228,11 @@ where
                                     Ok(n) => n,
                                     Err(_) => continue,
                                 };
-                                let norm_seq = match std::str::from_utf8(&norm.allele) {
-                                    Ok(s) => s,
-                                    Err(_) => continue,
+                                let Ok(vrs_id) =
+                                    dw.normalized_allele_identifier(&w.seq_accession, &norm)
+                                else {
+                                    continue;
                                 };
-                                let vrs_id = dw.allele_identifier_literal(
-                                    &w.seq_accession,
-                                    norm.start,
-                                    norm.end,
-                                    norm_seq,
-                                );
                                 let row = VrsRow {
                                     chrom: w.name.to_string(),
                                     pos,
@@ -262,16 +261,11 @@ where
                                         Ok(n) => n,
                                         Err(_) => continue,
                                     };
-                                    let norm_seq = match std::str::from_utf8(&norm.allele) {
-                                        Ok(s) => s,
-                                        Err(_) => continue,
+                                    let Ok(vrs_id) =
+                                        dw.normalized_allele_identifier(&w.seq_accession, &norm)
+                                    else {
+                                        continue;
                                     };
-                                    let vrs_id = dw.allele_identifier_literal(
-                                        &w.seq_accession,
-                                        norm.start,
-                                        norm.end,
-                                        norm_seq,
-                                    );
                                     let row = VrsRow {
                                         chrom: w.name.to_string(),
                                         pos,
