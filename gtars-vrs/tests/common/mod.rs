@@ -110,7 +110,7 @@ mod synthetic {
         let collection_digest = store
             .iter_collections()
             .next()
-            .map(|c| c.metadata.digest.clone())
+            .map(|c| c.unwrap().metadata.digest.clone())
             .expect("collection");
 
         let coll = store.get_collection(&collection_digest).unwrap();

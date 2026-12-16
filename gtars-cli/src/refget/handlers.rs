@@ -45,11 +45,11 @@ fn run_cache(matches: &ArgMatches) -> Result<()> {
     } else if let Some(c) = matches.get_one::<String>("collection") {
         let resolved = resolve_collection_arg(&store, c)?;
         store
-            .get_collection(&resolved)
-            .map_err(|e| anyhow::anyhow!("Failed to load collection {}: {}", resolved, e))?
-            .sequences
-            .iter()
-            .map(|r| r.metadata().sha512t24u.clone())
+            .load_collection(&resolved)
+            .map_err(|e| anyhow::anyhow!("Failed to load collection {}: {}", resolved, e))?;
+        store
+            .collection_members(&resolved)?
+            .map(|m| m.seq().sha512t24u().to_string())
             .collect()
     } else {
         store

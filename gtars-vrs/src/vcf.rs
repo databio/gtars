@@ -78,26 +78,21 @@ pub(crate) fn build_name_to_digest(
     store: &mut RefgetStore,
     collection_digest: &str,
 ) -> Result<HashMap<String, String>> {
-    let collection = store
-        .get_collection(collection_digest)
-        .context("Failed to get sequence collection")?;
-
-    let mut name_to_digest: HashMap<String, String> = HashMap::new();
-    for seq_record in &collection.sequences {
-        let meta = seq_record.metadata();
-        name_to_digest.insert(meta.name.clone(), meta.sha512t24u.clone());
+    if !store.is_collection_loaded(collection_digest) {
+        store
+            .load_collection(collection_digest)
+            .context("Failed to get sequence collection")?;
     }
-    Ok(name_to_digest)
+    Ok(store
+        .collection_members(collection_digest)?
+        .map(|m| (m.name().to_string(), m.seq().sha512t24u().to_string()))
+        .collect())
 }
 
 /// Ensure a sequence's bytes are resident (Full) without decoding. For on-disk
 /// stores this loads the encoded `.seq`; for in-memory stores it is a no-op.
 pub(crate) fn ensure_resident(store: &mut RefgetStore, raw_digest: &str) -> Result<()> {
-    let resident = store
-        .get_sequence(raw_digest)
-        .map(|r| r.sequence().is_some())
-        .unwrap_or(false);
-    if !resident {
+    if !store.is_sequence_loaded(raw_digest) {
         store.load_sequence(raw_digest)?;
     }
     Ok(())
@@ -261,10 +256,10 @@ pub fn compute_vrs_ids_parallel_encoded(
     let n_workers = threads.max(1);
 
     // Build the shared per-sequence entries once via the canonical builder,
-    // borrowing the store's bytes. The builder picks decoded vs 2-bit-encoded by
-    // length, so the view is mode-correct without the worker knowing the storage
-    // mode. We index records by sequence position to avoid per-record hashing in
-    // the workers and to give each entry a stable index.
+    // borrowing the store's bytes. The builder asks the store for its mode, so
+    // the worker does not need to know it. We index records by sequence
+    // position to avoid per-record hashing in the workers and to give each
+    // entry a stable index.
     let mut seq_index_of_digest: HashMap<String, usize> = HashMap::new();
     let mut seqs: Vec<SeqEntry> = Vec::new();
     // Map chrom name -> seq_index, lazily filled as the reader sees new chroms.
@@ -276,10 +271,10 @@ pub fn compute_vrs_ids_parallel_encoded(
             let view = ref_view_for(store, digest.as_str()).with_context(|| {
                 format!("sequence {digest} not resident/encoded in readonly store")
             })?;
-            let rec = store
-                .get_sequence(digest.as_str())
-                .with_context(|| format!("get_sequence {digest}"))?;
-            let accession = format!("SQ.{}", rec.metadata().sha512t24u);
+            let seq = store
+                .sequence_view(digest)
+                .with_context(|| format!("sequence {digest} not found"))?;
+            let accession = format!("SQ.{}", seq.sha512t24u());
             let i = seqs.len();
             seqs.push(SeqEntry { accession, view });
             seq_index_of_digest.insert(digest.clone(), i);
@@ -767,10 +762,10 @@ fn build_seq_table<'a>(
             let view = ref_view_for(store, digest.as_str()).with_context(|| {
                 format!("sequence {digest} not resident/encoded in readonly store")
             })?;
-            let rec = store
-                .get_sequence(digest.as_str())
-                .with_context(|| format!("get_sequence {digest}"))?;
-            let accession = format!("SQ.{}", rec.metadata().sha512t24u);
+            let seq = store
+                .sequence_view(digest)
+                .with_context(|| format!("sequence {digest} not found"))?;
+            let accession = format!("SQ.{}", seq.sha512t24u());
             let i = seqs.len();
             seqs.push(SeqEntry { accession, view });
             seq_index_of_digest.insert(digest.clone(), i);

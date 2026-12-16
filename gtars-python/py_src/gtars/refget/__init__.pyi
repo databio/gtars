@@ -104,7 +104,9 @@ class SequenceRecord:
 
     Attributes:
         metadata: Sequence metadata (name, length, digests).
-        sequence: Raw sequence data if loaded, None for stubs.
+        sequence: The letters of the sequence, one byte each, if loaded. None
+            for stubs. Never packed bytes, whatever the storage mode of the
+            store the record came from.
         is_loaded: Whether sequence data is loaded (True) or just metadata (False).
     """
 
@@ -117,13 +119,10 @@ class SequenceRecord:
         ...
 
     def decode(self) -> Optional[str]:
-        """Decode and return the sequence data as a string.
-
-        For Full records with sequence data, returns the decoded sequence.
-        For Stub records without sequence data, returns None.
+        """The letters of the sequence as a string.
 
         Returns:
-            Decoded sequence string if data is available, None otherwise.
+            The sequence if its data is loaded, None for stubs.
         """
         ...
 

@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::Result;
 use std::fs::create_dir_all;
 
-use crate::digest::{SequenceCollection, SequenceRecord, strip_sq_prefix};
+use crate::digest::{SequenceCollection, SequenceMetadata, SequenceRecord, strip_sq_prefix};
 // Only the filesystem FASTA-import wrappers use this return type.
 #[cfg(feature = "filesystem")]
 use crate::digest::SequenceCollectionMetadata;
@@ -154,14 +154,10 @@ impl RefgetStore {
     }
 
     /// Load a single sequence by digest. Accepts "SQ."-prefixed and MD5
-    /// digests; the disk loader needs the canonical SHA-512/24u key.
+    /// digests.
     pub fn load_sequence(&mut self, digest: &str) -> Result<()> {
         self.inner.ensure_sequence_index_loaded()?;
-        let canonical_digest = self
-            .inner
-            .get_sequence(strip_sq_prefix(digest))
-            .map(|record| record.metadata().sha512t24u.clone())?;
-        self.inner.load_sequence(&canonical_digest)
+        self.inner.load_sequence(strip_sq_prefix(digest))
     }
 
     /// Load the sequence index if needed, then download `digests` into the
@@ -183,10 +179,9 @@ impl RefgetStore {
 
     /// Lazy-loading get_collection. Loads on first access.
     pub fn get_collection(&mut self, digest: &str) -> Result<SequenceCollection> {
-        if let Ok(coll) = self.inner.get_collection(digest) {
-            return Ok(coll);
+        if !self.inner.is_collection_loaded(digest) {
+            self.inner.load_collection(digest)?;
         }
-        self.inner.load_collection(digest)?;
         self.inner.get_collection(digest)
     }
 
@@ -220,19 +215,16 @@ impl RefgetStore {
 
     /// Retrieve one sequence, loading only its body when necessary.
     ///
-    /// The readonly lookup accepts MD5 aliases, but the disk loader needs the
-    /// canonical SHA-512/24u key, so resolve before loading.
+    /// Returns its letters, so it unpacks the whole sequence. Use
+    /// [`ReadonlyRefgetStore::sequence_view`] for metadata.
     pub fn get_sequence<K: AsRef<[u8]>>(&mut self, digest: K) -> Result<SequenceRecord> {
         self.inner.ensure_sequence_index_loaded()?;
         let digest = String::from_utf8_lossy(digest.as_ref());
-        let canonical_digest = self
-            .inner
-            .get_sequence(strip_sq_prefix(&digest))
-            .map(|record| record.metadata().sha512t24u.clone())?;
-        if !self.inner.is_sequence_loaded(&canonical_digest) {
-            self.inner.load_sequence(&canonical_digest)?;
+        let digest = strip_sq_prefix(&digest);
+        if !self.inner.is_sequence_loaded(digest) {
+            self.inner.load_sequence(digest)?;
         }
-        self.inner.get_sequence(&canonical_digest)
+        self.inner.get_sequence(digest)
     }
 
     /// Retrieve a named sequence from a collection, loading only that
@@ -248,8 +240,10 @@ impl RefgetStore {
         }
         let canonical_digest = self
             .inner
-            .get_sequence_by_name(collection_digest.as_bytes(), sequence_name)
-            .map(|record| record.metadata().sha512t24u.clone())?;
+            .member_by_name(collection_digest.as_bytes(), sequence_name)?
+            .seq()
+            .sha512t24u()
+            .to_string();
         if !self.inner.is_sequence_loaded(&canonical_digest) {
             self.inner.load_sequence(&canonical_digest)?;
         }
@@ -460,11 +454,8 @@ impl RefgetStore {
         self.inner.disable_persistence();
     }
 
-    /// Digest and insert raw sequence bytes without a collection association.
-    ///
-    /// Unlike `add_sequence_record`, this method can reliably encode a
-    /// single-base sequence because its input is known to be raw bytes.
-    /// Returns the sequence's sha512t24u digest.
+    /// Digest and insert a sequence given as letters, without a collection
+    /// association. Returns the sequence's sha512t24u digest.
     pub fn ingest_sequence(&mut self, name: &str, bytes: &[u8]) -> Result<String> {
         self.inner.ingest_sequence(name, bytes)
     }
@@ -504,9 +495,20 @@ impl RefgetStore {
         self.inner.add_sequence_collections_from_fastas(files, opts)
     }
 
-    /// Add a SequenceRecord directly to the store.
+    /// Add a SequenceRecord, which holds the sequence's letters, to the store.
     pub fn add_sequence_record(&mut self, sr: SequenceRecord, force: bool) -> Result<()> {
         self.inner.add_sequence_record(sr, force)
+    }
+
+    /// Add a sequence whose letters are already packed with the alphabet in
+    /// `metadata`. See [`ReadonlyRefgetStore::add_encoded_sequence`].
+    pub fn add_encoded_sequence(
+        &mut self,
+        metadata: SequenceMetadata,
+        packed: Vec<u8>,
+        force: bool,
+    ) -> Result<()> {
+        self.inner.add_encoded_sequence(metadata, packed, force)
     }
 
     /// Remove a collection from the store.

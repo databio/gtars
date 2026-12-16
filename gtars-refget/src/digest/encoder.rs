@@ -45,7 +45,8 @@ impl SequenceEncoder {
 
         SequenceEncoder {
             alphabet,
-            encoded_sequence: Vec::with_capacity(estimated_bytes),
+            // One spare byte, the amount `update` reserves, so it never regrows.
+            encoded_sequence: Vec::with_capacity(estimated_bytes + 1),
             bit_pos: 0,
             buffer: 0,
             buffer_bits: 0,

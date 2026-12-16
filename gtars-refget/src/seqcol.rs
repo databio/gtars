@@ -151,8 +151,8 @@ impl ReadonlyRefgetStore {
 
     /// Compare two collections by digest. Both must be preloaded.
     pub fn compare(&self, digest_a: &str, digest_b: &str) -> Result<SeqColComparison> {
-        let coll_a = self.get_collection(digest_a)?;
-        let coll_b = self.get_collection(digest_b)?;
+        let coll_a = self.get_collection_stubs(digest_a)?;
+        let coll_b = self.get_collection_stubs(digest_b)?;
         Ok(coll_a.compare(&coll_b))
     }
 
@@ -162,8 +162,8 @@ impl ReadonlyRefgetStore {
         digest_a: &str,
         digest_b: &str,
     ) -> Result<crate::digest::CollectionNameMatch> {
-        let coll_a = self.get_collection(digest_a)?;
-        let coll_b = self.get_collection(digest_b)?;
+        let coll_a = self.get_collection_stubs(digest_a)?;
+        let coll_b = self.get_collection_stubs(digest_b)?;
         coll_a.match_sequence_names(&coll_b)
     }
 
@@ -180,7 +180,7 @@ impl ReadonlyRefgetStore {
         digest_a: &str,
         external: &CollectionLevel2,
     ) -> Result<SeqColComparison> {
-        let coll_a = self.get_collection(digest_a)?;
+        let coll_a = self.get_collection_stubs(digest_a)?;
         let arrays_a = coll_a.to_comparison_arrays();
         let arrays_b = level2_to_comparison_arrays(external);
         Ok(compare_arrays(
@@ -266,7 +266,7 @@ impl ReadonlyRefgetStore {
         }
 
         // Load the first matching collection
-        let collection = self.get_collection(&collections[0])?;
+        let collection = self.get_collection_stubs(&collections[0])?;
         let lvl2 = collection.to_level2();
 
         let value = match attr_name {

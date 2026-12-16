@@ -24,14 +24,14 @@ use super::readonly::ReadonlyRefgetStore;
 impl ReadonlyRefgetStore {
     /// The record of a sequence, looked up by sha512t24u digest only.
     pub(crate) fn t_seq<K: AsRef<[u8]>>(&self, digest: K) -> Option<SequenceRecord> {
-        self.catalog.find_sha(digest).map(|r| self.seq_record(r))
+        self.catalog.find_sha(digest).map(|r| self.seq_record(r).unwrap())
     }
 
     /// Every sequence record, keyed by sha512t24u digest.
     pub(crate) fn t_seq_map(&self) -> HashMap<DigestKey, SequenceRecord> {
         self.catalog
             .seq_rows()
-            .map(|r| (self.catalog.seq(r).sha512t24u().to_key(), self.seq_record(r)))
+            .map(|r| (self.catalog.seq(r).sha512t24u().to_key(), self.seq_record(r).unwrap()))
             .collect()
     }
 
@@ -174,16 +174,12 @@ fn test_mode_switching() {
             .add_sequence_collection_from_fasta(&temp_fasta_path, FastaImportOptions::new())
             .unwrap();
 
-        if let Some(SequenceRecord::Full { sequence, .. }) = store.t_seq(&chr1_key) {
-            assert_eq!(&sequence[..], b"ATGCATGCATGC");
-        }
+        assert_eq!(store.loaded_bytes(chr1_key).unwrap(), b"ATGCATGCATGC");
         let seq_before = store.get_sequence(&chr1_sha).unwrap().decode().unwrap();
 
         store.set_encoding_mode(StorageMode::Encoded).unwrap();
 
-        if let Some(SequenceRecord::Full { sequence, .. }) = store.t_seq(&chr1_key) {
-            assert_eq!(sequence.len(), 3);
-        }
+        assert_eq!(store.loaded_bytes(chr1_key).unwrap().len(), 3);
         let seq_after = store.get_sequence(&chr1_sha).unwrap().decode().unwrap();
         assert_eq!(seq_before, seq_after);
     }
@@ -195,16 +191,12 @@ fn test_mode_switching() {
             .add_sequence_collection_from_fasta(&temp_fasta_path, FastaImportOptions::new())
             .unwrap();
 
-        if let Some(SequenceRecord::Full { sequence, .. }) = store.t_seq(&chr1_key) {
-            assert_eq!(sequence.len(), 3);
-        }
+        assert_eq!(store.loaded_bytes(chr1_key).unwrap().len(), 3);
         let seq_before = store.get_sequence(&chr1_sha).unwrap().decode().unwrap();
 
         store.disable_encoding();
 
-        if let Some(SequenceRecord::Full { sequence, .. }) = store.t_seq(&chr1_key) {
-            assert_eq!(&sequence[..], b"ATGCATGCATGC");
-        }
+        assert_eq!(store.loaded_bytes(chr1_key).unwrap(), b"ATGCATGCATGC");
         let seq_after = store.get_sequence(&chr1_sha).unwrap().decode().unwrap();
         assert_eq!(seq_before, seq_after);
     }
@@ -1441,31 +1433,22 @@ fn test_add_sequence_record_standalone() {
 }
 
 #[test]
-fn test_add_sequence_record_packed_bytes_in_encoded_mode() {
-    // Mirrors panget's pre-packing insert pattern: digest the ASCII sequence,
-    // then pack it to the alphabet's encoded byte size before inserting into
-    // an Encoded-mode store. This must be accepted (not just raw ASCII).
+fn test_add_encoded_sequence_keeps_packed_bytes_in_encoded_mode() {
+    // panget packs reference chromosomes itself, in parallel, and adds them
+    // already packed. An Encoded store must keep those bytes as they are.
     use crate::digest::{digest_sequence, encode_sequence, lookup_alphabet};
 
     let mut store = RefgetStore::in_memory();
-    store.set_encoding_mode(StorageMode::Encoded).unwrap();
+    assert_eq!(store.storage_mode(), StorageMode::Encoded);
 
-    let record = digest_sequence("test", b"ACGTACGT");
-    let digest = record.metadata().sha512t24u.clone();
+    let metadata = digest_sequence("test", b"ACGTACGT").metadata().clone();
+    let digest = metadata.sha512t24u.clone();
+    let packed = encode_sequence(b"ACGTACGT", lookup_alphabet(&metadata.alphabet)).unwrap();
 
-    let packed_record = match record {
-        SequenceRecord::Full { metadata, sequence } => {
-            let alphabet = lookup_alphabet(&metadata.alphabet);
-            let encoded = encode_sequence(&*sequence, alphabet).unwrap();
-            SequenceRecord::Full { metadata, sequence: encoded.into() }
-        }
-        other => other,
-    };
+    store.add_encoded_sequence(metadata, packed.clone(), false).unwrap();
 
-    store.add_sequence_record(packed_record, false).unwrap();
-
-    let substring = store.get_substring(digest.as_bytes(), 0, 8).unwrap();
-    assert_eq!(substring, "ACGTACGT");
+    assert_eq!(store.loaded_bytes(&digest).unwrap(), packed);
+    assert_eq!(store.get_substring(&digest, 0, 8).unwrap(), "ACGTACGT");
 }
 
 #[test]
@@ -1587,7 +1570,7 @@ fn test_iter_collections_partial_results_on_missing_rgsi() {
 
     loaded.load_collection(&meta2.digest).unwrap();
 
-    let collections: Vec<_> = loaded.iter_collections().collect();
+    let collections = loaded.iter_collections().collect::<anyhow::Result<Vec<_>>>().unwrap();
     assert_eq!(collections.len(), 1);
     assert_eq!(collections[0].metadata.digest, meta2.digest);
 }
@@ -1623,7 +1606,7 @@ fn test_iter_sequences_returns_stubs_for_unloaded() {
     let mut loaded = RefgetStore::open_local(&store_path).unwrap();
     assert_eq!(loaded.catalog.n_sequences(), 2);
 
-    let sequences: Vec<_> = loaded.iter_sequences().collect();
+    let sequences = loaded.iter_sequences().collect::<anyhow::Result<Vec<_>>>().unwrap();
     assert_eq!(sequences.len(), 2);
     let loaded_count = sequences.iter().filter(|r| r.is_loaded()).count();
     assert_eq!(loaded_count, 0);
@@ -1634,7 +1617,7 @@ fn test_iter_sequences_returns_stubs_for_unloaded() {
     let surviving_digest = &seq_digests[1];
     loaded.load_sequence(surviving_digest).unwrap();
 
-    let sequences: Vec<_> = loaded.iter_sequences().collect();
+    let sequences = loaded.iter_sequences().collect::<anyhow::Result<Vec<_>>>().unwrap();
     let loaded_count = sequences.iter().filter(|r| r.is_loaded()).count();
     assert_eq!(loaded_count, 1);
 }
@@ -3428,23 +3411,8 @@ fn build_zstd_roundtrip_store(
     let store_path = dir.path().join("store");
     let mut store = RefgetStore::on_disk(&store_path).unwrap();
     store.set_encoding_mode(mode).unwrap();
-    // digest_sequence builds the ASCII SequenceRecord (metadata + raw bytes);
-    // for Encoded we must 2-bit pre-pack, for Raw/Zstd we pass ASCII through
-    // (the store owns zstd compression). This mirrors panget's store_fill_chunk.
     let record = crate::digest::digest_sequence(name, ascii);
     let digest = record.metadata().sha512t24u.clone();
-    let record = if mode == StorageMode::Encoded {
-        match record {
-            SequenceRecord::Full { metadata, sequence } => {
-                let alphabet = crate::digest::lookup_alphabet(&metadata.alphabet);
-                let packed = crate::digest::encode_sequence(&sequence[..], alphabet).unwrap();
-                SequenceRecord::Full { metadata, sequence: packed.into() }
-            }
-            other => other,
-        }
-    } else {
-        record
-    };
     store.add_sequence_record(record, false).unwrap();
     store.write().unwrap();
     (dir, store, digest)
@@ -6316,6 +6284,7 @@ fn verify_parallel_matches_serial() {
 // =========================================================================
 mod packed_layout {
     use super::*;
+    use crate::digest::digest_sequence;
 
     /// A multi-record FASTA whose names are deliberately NOT digest-sorted, so a
     /// digest-sorted sidecar differs from FASTA order.
@@ -6706,27 +6675,14 @@ mod packed_layout {
     // incremental writes (panget's add_sequence_record path).
     #[test]
     fn incremental_add_sequence_record() {
-        use crate::digest::{digest_sequence, encode_sequence, lookup_alphabet};
-
         let dir = tempdir().unwrap();
         let (sha1, sha2);
         {
             let mut s = RefgetStore::on_disk_packed(dir.path()).unwrap();
             s.set_quiet(true);
 
-            let pack_encoded = |name: &str, seq: &[u8]| -> SequenceRecord {
-                match digest_sequence(name, seq) {
-                    SequenceRecord::Full { metadata, sequence } => {
-                        let alphabet = lookup_alphabet(&metadata.alphabet);
-                        let encoded = encode_sequence(&sequence[..], alphabet);
-                        SequenceRecord::Full { metadata, sequence: encoded.unwrap().into() }
-                    }
-                    other => other,
-                }
-            };
-
-            let r1 = pack_encoded("seg1", b"ACGTACGTACGT");
-            let r2 = pack_encoded("seg2", b"GGGGCCCCAAAA");
+            let r1 = digest_sequence("seg1", b"ACGTACGTACGT");
+            let r2 = digest_sequence("seg2", b"GGGGCCCCAAAA");
             sha1 = r1.metadata().sha512t24u.clone();
             sha2 = r2.metadata().sha512t24u.clone();
             s.add_sequence_record(r1, false).unwrap();
@@ -7070,19 +7026,6 @@ mod packed_layout {
         }
     }
 
-    /// A Full record holding 2-bit encoded bytes, as `add_sequence_record`
-    /// expects in an Encoded store.
-    fn encoded_record(name: &str, seq: &[u8]) -> SequenceRecord {
-        use crate::digest::{digest_sequence, encode_sequence, lookup_alphabet};
-        match digest_sequence(name, seq) {
-            SequenceRecord::Full { metadata, sequence } => {
-                let encoded = encode_sequence(&sequence[..], lookup_alphabet(&metadata.alphabet));
-                SequenceRecord::Full { metadata, sequence: encoded.unwrap().into() }
-            }
-            other => other,
-        }
-    }
-
     /// Pack names (without `.pack`) listed in the store's sidecar.
     fn sidecar_packs(dir: &std::path::Path) -> std::collections::HashSet<String> {
         match fs::read(dir.join("sequences.pack.idx")) {
@@ -7102,7 +7045,7 @@ mod packed_layout {
         {
             let mut s = RefgetStore::on_disk_packed(dir.path()).unwrap();
             s.set_quiet(true);
-            s.add_sequence_record(encoded_record("seg1", b"ACGTACGTACGT"), false).unwrap();
+            s.add_sequence_record(digest_sequence("seg1", b"ACGTACGTACGT"), false).unwrap();
             let temps = fs::read_dir(dir.path().join("packs")).unwrap().count();
             assert_eq!(temps, 1, "the session pack should be open");
         }
@@ -7120,7 +7063,7 @@ mod packed_layout {
         a.set_pack_cap_bytes(1);
         let mut held = Vec::new();
         for (name, bases) in [("a1", "TTTTGGGGCCCCAAAA"), ("a2", "GGGGAAAATTTTCCCC")] {
-            let record = encoded_record(name, bases.as_bytes());
+            let record = digest_sequence(name, bases.as_bytes());
             held.push((record.metadata().sha512t24u.clone(), bases));
             a.add_sequence_record(record, false).unwrap();
         }
@@ -7298,7 +7241,7 @@ mod packed_layout {
                     session.file.seek(SeekFrom::Start(session.len)).unwrap();
                     session.file.write_all(b"partial write").unwrap();
                 }
-                let record = encoded_record(name, bases.as_bytes());
+                let record = digest_sequence(name, bases.as_bytes());
                 held.push((record.metadata().sha512t24u.clone(), bases));
                 s.add_sequence_record(record, false).unwrap();
             }
@@ -7360,8 +7303,8 @@ mod packed_layout {
             }
             .unwrap();
             s.set_quiet(true);
-            let kept = encoded_record("kept", kept_bases.as_bytes());
-            let failed = encoded_record("failed", failed_bases.as_bytes());
+            let kept = digest_sequence("kept", kept_bases.as_bytes());
+            let failed = digest_sequence("failed", failed_bases.as_bytes());
             let mut held = vec![(kept.metadata().sha512t24u.clone(), kept_bases)];
             s.add_sequence_record(kept, false).unwrap();
             s.write().unwrap();
@@ -7391,7 +7334,7 @@ mod packed_layout {
                 return;
             }
             let new_add = s.add_sequence_record(failed.clone(), false);
-            let renamed = encoded_record("renamed", kept_bases.as_bytes());
+            let renamed = digest_sequence("renamed", kept_bases.as_bytes());
             let forced_add = s.add_sequence_record(renamed, true);
             set_mode(0o755);
             new_add.expect_err("adding a record whose bytes cannot be written must fail");
@@ -7695,4 +7638,41 @@ fn test_molecule_filter() {
     }
     assert!("rna".parse::<Molecule>().is_err());
     assert_eq!("DNA".parse::<Molecule>().unwrap(), Molecule::Dna);
+}
+
+// =========================================================================
+// Records hold letters; only the store knows its own form
+// =========================================================================
+
+/// The packed form of `A` and of `EL` is as long as its letters (issue #285).
+#[test]
+fn test_short_sequences_read_back() {
+    use crate::digest::digest_sequence;
+
+    let mut store = RefgetStore::in_memory();
+    for letters in ["A", "EL"] {
+        let record = digest_sequence("s", letters.as_bytes());
+        let digest = record.metadata().sha512t24u.clone();
+        assert_eq!(record.decode().unwrap(), letters);
+        store.add_sequence_record(record, false).unwrap();
+        assert_eq!(store.get_sequence(&digest).unwrap().decode().unwrap(), letters);
+    }
+}
+
+#[test]
+fn test_copy_record_between_stores_of_different_modes() {
+    let letters = "ACGGTTCAAG".repeat(10);
+    for (from, to) in [
+        (StorageMode::Encoded, StorageMode::Raw),
+        (StorageMode::Zstd, StorageMode::Encoded),
+    ] {
+        let mut source = RefgetStore::in_memory();
+        source.set_encoding_mode(from).unwrap();
+        let digest = source.ingest_sequence("s", letters.as_bytes()).unwrap();
+
+        let mut target = RefgetStore::in_memory();
+        target.set_encoding_mode(to).unwrap();
+        target.add_sequence_record(source.get_sequence(&digest).unwrap(), false).unwrap();
+        assert_eq!(target.get_substring(&digest, 0, 100).unwrap(), letters, "{from:?} to {to:?}");
+    }
 }

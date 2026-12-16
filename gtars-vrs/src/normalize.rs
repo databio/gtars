@@ -11,7 +11,7 @@
 use std::cell::RefCell;
 
 use gtars_refget::digest::alphabet::lookup_alphabet;
-use gtars_refget::store::ReadonlyRefgetStore;
+use gtars_refget::store::{ReadonlyRefgetStore, StorageMode};
 
 use crate::models::VrsVersion;
 
@@ -138,34 +138,38 @@ pub enum RefViewError {
     /// The record exists but its bytes are not resident (not loaded).
     #[error("sequence not resident in store")]
     NotResident,
+    /// The store keeps compressed sequences, which cannot be read base by base.
+    #[error("VRS IDs need a store in Raw or Encoded mode, and this one is in Zstd mode")]
+    UnsupportedMode,
 }
 
 /// Build a [`RefView`] over a resident sequence's bytes.
 ///
-/// Whether the bytes are already-decoded (`len == length`) or 2-bit-packed
-/// (shorter) is decided by length — robust to storage mode and to the legacy
-/// mmap'd decoded-cache variant. The record must be resident (Full); load it
-/// first for on-disk stores.
+/// The store's mode says which form the bytes are in. The sequence must be
+/// loaded; load it first for on-disk stores.
 pub fn ref_view_for<'a>(
     store: &'a ReadonlyRefgetStore,
     raw_digest: &str,
 ) -> Result<RefView<'a>, RefViewError> {
+    let mode = store.storage_mode();
+    if mode == StorageMode::Zstd {
+        return Err(RefViewError::UnsupportedMode);
+    }
     let view = store
         .sequence_view(raw_digest)
         .ok_or(RefViewError::NotFound)?;
-    let length = view.length();
     let bytes = store.loaded_bytes(raw_digest).ok_or(RefViewError::NotResident)?;
     let alphabet = lookup_alphabet(&view.alphabet());
-    let bps = alphabet.bits_per_symbol;
-    let expected_encoded = length.saturating_mul(bps).div_ceil(8);
-    // ASCII (8 bps) is always raw. Otherwise the packed size is authoritative:
-    // a buffer matching expected_encoded is bit-packed even when that equals
-    // `length` for very short non-2-bit sequences (old `len==length` misread those).
-    let is_raw = bps == 8 || (bytes.len() == length && bytes.len() != expected_encoded);
-    Ok(if is_raw {
+    // The 8-bit alphabet is not packed, so its bytes are letters in either mode.
+    Ok(if mode == StorageMode::Raw || alphabet.bits_per_symbol == 8 {
         RefView::Decoded(bytes)
     } else {
-        RefView::Encoded(EncodedSeq { bytes, length, bits_per_symbol: bps, decoding_array: alphabet.decoding_array })
+        RefView::Encoded(EncodedSeq {
+            bytes,
+            length: view.length(),
+            bits_per_symbol: alphabet.bits_per_symbol,
+            decoding_array: alphabet.decoding_array,
+        })
     })
 }
 

@@ -53,7 +53,7 @@ fn build_readonly_store() -> (
     let collection_digest = store
         .iter_collections()
         .next()
-        .map(|c| c.metadata.digest.clone())
+        .map(|c| c.unwrap().metadata.digest.clone())
         .expect("collection");
     let coll = store.get_collection(&collection_digest).unwrap();
     let mut name_to_digest = HashMap::new();

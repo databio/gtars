@@ -40,11 +40,11 @@
 //! from different files interleave.
 
 use super::*;
-use super::readonly::ReadonlyRefgetStore;
+use super::readonly::{ReadonlyRefgetStore, to_stored};
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread::available_parallelism;
 use std::time::Instant;
 
@@ -54,7 +54,7 @@ use crossbeam_channel::{bounded, Receiver, Sender};
 use crate::collection::SequenceCollectionExt;
 use crate::digest::{
     SequenceCollection, SequenceCollectionMetadata,
-    SequenceEncoder, SequenceMetadata, SequenceRecord,
+    SequenceMetadata, SequenceRecord,
 };
 use crate::hashkeyable::{DigestKey, HashKeyable};
 
@@ -83,10 +83,11 @@ type WriteJob = (PathBuf, Vec<u8>);
 
 /// A fully-built sequence ready for the single inserter, in FASTA order.
 ///
-/// Carries the encoded bytes ONLY from emission until the inserter writes them
+/// Carries the bytes ONLY from emission until the inserter writes them
 /// to disk; the inserter then drops the bytes and keeps only metadata.
 struct ReadySequence {
     metadata: SequenceMetadata,
+    /// The sequence in the store's form (see [`store_form`]).
     sequence_data: Vec<u8>,
     aliases: Vec<(String, String)>,
 }
@@ -121,6 +122,11 @@ enum InsertMsg {
         source_path: PathBuf,
         seq_count: usize,
     },
+}
+
+/// Convert letters to the bytes a store of `mode` keeps, dropping the letters.
+fn store_form(mode: StorageMode, metadata: &SequenceMetadata, letters: Vec<u8>) -> Result<Vec<u8>> {
+    to_stored(mode, metadata, Arc::new(letters)).map(Arc::unwrap_or_clone)
 }
 
 // ============================================================================
@@ -287,22 +293,6 @@ fn build_collection_full(
                 } else {
                     vec![]
                 };
-                let sequence_data = match mode {
-                    StorageMode::Encoded => {
-                        let mut encoder = SequenceEncoder::new(alphabet, length);
-                        encoder.update(&raw_bytes);
-                        drop(raw_bytes);
-                        encoder
-                            .finalize()
-                            .with_context(|| format!("encoding {name}"))?
-                    }
-                    StorageMode::Raw => raw_bytes,
-                    // Zstd stores compress the whole ASCII body at the store's
-                    // write seam (add_sequence_record[_deferred_write]); pass
-                    // ASCII through here unpacked.
-                    StorageMode::Zstd => raw_bytes,
-                };
-
                 let metadata = SequenceMetadata {
                     name,
                     description,
@@ -312,6 +302,7 @@ fn build_collection_full(
                     alphabet,
                     fai: None,
                 };
+                let sequence_data = store_form(mode, &metadata, raw_bytes)?;
 
                 decompress_tx
                     .send(ToDigest::AlreadyDone(ReadySequence {
@@ -399,21 +390,7 @@ fn build_collection_full(
     for msg in digest_rx {
         let ready = match msg {
             ToEncode::NeedsWork(digested) => {
-                let sequence_data = match mode {
-                    StorageMode::Encoded => {
-                        let mut encoder =
-                            SequenceEncoder::new(digested.metadata.alphabet, digested.metadata.length);
-                        encoder.update(&digested.raw_bytes);
-                        drop(digested.raw_bytes);
-                        encoder
-                            .finalize()
-                            .with_context(|| format!("encoding {}", digested.metadata.name))?
-                    }
-                    StorageMode::Raw => digested.raw_bytes,
-                    // See the Zstd note above: pass ASCII through; the store
-                    // write seam owns compression.
-                    StorageMode::Zstd => digested.raw_bytes,
-                };
+                let sequence_data = store_form(mode, &digested.metadata, digested.raw_bytes)?;
                 ReadySequence {
                     metadata: digested.metadata,
                     sequence_data,
@@ -574,26 +551,13 @@ fn build_collection_from_cached_metadata(
 
     // --- Thread 2 (this thread): encode + stream in FASTA order ---
     for unit in read_rx {
-        let sequence_data = match mode {
-            StorageMode::Encoded => {
-                let mut encoder =
-                    SequenceEncoder::new(unit.metadata.alphabet, unit.metadata.length);
-                encoder.update(&unit.raw_bytes);
-                drop(unit.raw_bytes);
-                encoder.finalize().map_err(|e| {
-                    BuildError::Encode(anyhow::Error::new(e).context(format!(
-                        "encoding {} with the alphabet from cached metadata {}; \
-                         delete the stale .rgsi cache and re-import",
-                        unit.metadata.name,
-                        rgsi_path.display()
-                    )))
-                })?
-            }
-            StorageMode::Raw => unit.raw_bytes,
-            // See the Zstd note above: pass ASCII through; the store write seam
-            // owns compression.
-            StorageMode::Zstd => unit.raw_bytes,
-        };
+        let sequence_data = store_form(mode, &unit.metadata, unit.raw_bytes).map_err(|e| {
+            BuildError::Encode(e.context(format!(
+                "using the alphabet from cached metadata {}; \
+                 delete the stale .rgsi cache and re-import",
+                rgsi_path.display()
+            )))
+        })?;
         let ready = ReadySequence {
             metadata: unit.metadata,
             sequence_data,
@@ -1040,11 +1004,9 @@ impl ReadonlyRefgetStore {
                         let mem_is_new =
                             !writer_disk_backed && self.catalog.find_sha(&metadata.sha512t24u).is_none();
                         let digest = packed.then(|| metadata.sha512t24u.clone());
-                        match self.add_sequence_record_deferred_write(
-                            SequenceRecord::Full {
-                                metadata,
-                                sequence: std::sync::Arc::new(sequence_data),
-                            },
+                        match self.add_stored_sequence_deferred_write(
+                            metadata,
+                            sequence_data,
                             force,
                         )? {
                             Some((full_path, bytes)) => {

@@ -33,7 +33,7 @@ fn main() {
     let collection_digest = store
         .iter_collections()
         .next()
-        .map(|c| c.metadata.digest.clone())
+        .map(|c| c.unwrap().metadata.digest.clone())
         .expect("collection");
 
     // Create test variants (genomic only - no transcript lookup needed)

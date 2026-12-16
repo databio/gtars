@@ -305,7 +305,9 @@ pub struct PyFaiRecord {
 ///
 /// Attributes:
 ///     metadata (SequenceMetadata): Sequence metadata (name, length, digests).
-///     sequence (bytes | None): Raw sequence data if loaded, None for stubs.
+///     sequence (bytes | None): The letters of the sequence, one byte each, if
+///         loaded. None for stubs. Never packed bytes, whatever the storage
+///         mode of the store the record came from.
 #[pyclass(name = "SequenceRecord", module = "gtars.refget")]
 #[derive(Clone)]
 pub struct PySequenceRecord {
@@ -895,14 +897,10 @@ impl PySequenceRecord {
         self.sequence.is_some()
     }
 
-    /// Decode the sequence data to a string.
-    ///
-    /// This method decodes the sequence data stored in this record. It handles
-    /// both raw (uncompressed UTF-8) and encoded (bit-packed) data automatically
-    /// based on the alphabet type.
+    /// The letters of the sequence as a string.
     ///
     /// Returns:
-    ///     Optional[str]: The decoded sequence string if data is loaded, None otherwise.
+    ///     Optional[str]: The sequence if data is loaded, None otherwise.
     ///
     /// Example:
     ///     >>> record = store.get_sequence_by_name(digest, "chr1")
@@ -910,8 +908,7 @@ impl PySequenceRecord {
     ///     >>> if sequence:
     ///     ...     print(f"First 50 bases: {sequence[:50]}")
     pub fn decode(&self) -> Option<String> {
-        let rust_record = SequenceRecord::from(self.clone());
-        rust_record.decode()
+        String::from_utf8(self.sequence.clone()?).ok()
     }
 }
 
@@ -1556,6 +1553,32 @@ impl PyRefgetStore {
     }
 }
 
+/// The exception for a failed read: KeyError if the store does not have the
+/// sequence, OSError if it does but its bytes could not be read or unpacked.
+fn read_error(in_store: bool, what: &str, e: anyhow::Error) -> PyErr {
+    if in_store {
+        pyo3::exceptions::PyIOError::new_err(format!("Could not read sequence {what}: {e:#}"))
+    } else {
+        pyo3::exceptions::PyKeyError::new_err(format!("Sequence not found: {what} ({e:#})"))
+    }
+}
+
+/// The sequence an alias names, or `None` if the store has no such alias or
+/// sequence.
+fn sequence_by_alias(
+    store: &ReadonlyRefgetStore,
+    namespace: &str,
+    alias: &str,
+) -> PyResult<Option<PySequenceRecord>> {
+    if store.get_sequence_metadata_by_alias(namespace, alias).is_none() {
+        return Ok(None);
+    }
+    store
+        .get_sequence_by_alias(namespace, alias)
+        .map(|r| Some(PySequenceRecord::from(r)))
+        .map_err(|e| read_error(true, &format!("{namespace}/{alias}"), e))
+}
+
 /// Lock a mutex, recovering the data if an earlier holder panicked.
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -1826,7 +1849,7 @@ impl PyRefgetStore {
     fn add_sequence(&self, py: Python<'_>, sequence: PySequenceRecord, force: bool) -> PyResult<()> {
         let sr = SequenceRecord::from(sequence);
         self.with_store(py, |s| s.add_sequence_record(sr, force))
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("{}", e)))
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("{:#}", e)))
     }
 
     /// Add a sequence collection from a FASTA file.
@@ -2071,14 +2094,11 @@ impl PyRefgetStore {
     ///     >>> record = store.get_sequence("SQ.aKF498dAxcJAqme6QYQ7EZ07-fiw8Kw2")
     fn get_sequence(&self, py: Python<'_>, digest: &str) -> PyResult<PySequenceRecord> {
         let digest = strip_sq_prefix(digest);
-        self.with_store(py, |s| s.get_sequence(digest))
-            .map(PySequenceRecord::from)
-            .map_err(|e| {
-                pyo3::exceptions::PyKeyError::new_err(format!(
-                    "Sequence not found: {} ({})",
-                    digest, e
-                ))
-            })
+        self.with_store(py, |s| {
+            s.get_sequence(digest)
+                .map_err(|e| read_error(s.sequence_view(digest).is_some(), digest, e))
+        })
+        .map(PySequenceRecord::from)
     }
 
     /// Retrieve a sequence by collection digest and sequence name.
@@ -2109,14 +2129,13 @@ impl PyRefgetStore {
         sequence_name: &str,
     ) -> PyResult<PySequenceRecord> {
         let collection_digest = strip_sq_prefix(collection_digest);
-        self.with_store(py, |s| s.get_sequence_by_name(collection_digest, sequence_name))
-            .map(PySequenceRecord::from)
-            .map_err(|e| {
-                pyo3::exceptions::PyKeyError::new_err(format!(
-                    "Sequence '{}' not found in collection {} ({})",
-                    sequence_name, collection_digest, e
-                ))
+        self.with_store(py, |s| {
+            s.get_sequence_by_name(collection_digest, sequence_name).map_err(|e| {
+                let known = s.member_by_name(collection_digest, sequence_name).is_ok();
+                read_error(known, &format!("'{sequence_name}' in collection {collection_digest}"), e)
             })
+        })
+        .map(PySequenceRecord::from)
     }
 
     /// Get metadata for a single sequence by digest (no sequence data).
@@ -2737,8 +2756,9 @@ impl PyRefgetStore {
     /// Example:
     ///     >>> for coll in store.iter_collections():
     ///     ...     print(f"{coll.digest}: {len(coll.sequences)} sequences")
-    fn iter_collections(&self, py: Python<'_>) -> Vec<PySequenceCollection> {
-        self.with_store(py, |s| s.iter_collections().map(PySequenceCollection::from).collect())
+    fn iter_collections(&self, py: Python<'_>) -> PyResult<Vec<PySequenceCollection>> {
+        self.with_store(py, |s| s.iter_collections().map(|c| c.map(PySequenceCollection::from)).collect::<anyhow::Result<_>>())
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("{e:#}")))
     }
 
     /// Iterate over all sequences with their data loaded.
@@ -2754,8 +2774,9 @@ impl PyRefgetStore {
     /// Example:
     ///     >>> for seq in store.iter_sequences():
     ///     ...     print(f"{seq.metadata.name}: {seq.decode()[:20]}...")
-    fn iter_sequences(&self, py: Python<'_>) -> Vec<PySequenceRecord> {
-        self.with_store(py, |s| s.iter_sequences().map(PySequenceRecord::from).collect())
+    fn iter_sequences(&self, py: Python<'_>) -> PyResult<Vec<PySequenceRecord>> {
+        self.with_store(py, |s| s.iter_sequences().map(|r| r.map(PySequenceRecord::from)).collect::<anyhow::Result<_>>())
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("{e:#}")))
     }
 
     /// Returns statistics about the store.
@@ -3354,9 +3375,8 @@ impl PyRefgetStore {
         py: Python<'_>,
         namespace: &str,
         alias: &str,
-    ) -> Option<PySequenceRecord> {
-        self.with_store(py, |s| s.get_sequence_by_alias(namespace, alias).ok())
-            .map(PySequenceRecord::from)
+    ) -> PyResult<Option<PySequenceRecord>> {
+        self.with_store(py, |s| sequence_by_alias(s, namespace, alias))
     }
 
     /// Reverse lookup: find all aliases pointing to this sequence digest.
@@ -3685,7 +3705,7 @@ impl PyRefgetStore {
                 gtars_vrs::vcf::compute_vrs_ids_from_vcf(s, collection_digest, vcf_path, version)
             })
             .map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!("VRS computation failed: {}", e))
+            pyo3::exceptions::PyRuntimeError::new_err(format!("VRS computation failed: {:#}", e))
         })?;
 
         let mut py_results = Vec::with_capacity(results.len());
@@ -4111,11 +4131,9 @@ impl PyReadonlyRefgetStore {
     fn get_sequence(&self, digest: &str) -> PyResult<PySequenceRecord> {
         let digest = strip_sq_prefix(digest);
         self.store
-            .get_sequence(digest.as_bytes())
-            .map(|record| PySequenceRecord::from(record.clone()))
-            .map_err(|e| {
-                pyo3::exceptions::PyKeyError::new_err(format!("Sequence not found: {} ({})", digest, e))
-            })
+            .get_sequence(digest)
+            .map(PySequenceRecord::from)
+            .map_err(|e| read_error(self.store.sequence_view(digest).is_some(), digest, e))
     }
 
     /// Retrieve a sequence by collection digest and name.
@@ -4129,10 +4147,8 @@ impl PyReadonlyRefgetStore {
             .get_sequence_by_name(collection_digest, sequence_name)
             .map(PySequenceRecord::from)
             .map_err(|e| {
-                pyo3::exceptions::PyKeyError::new_err(format!(
-                    "Sequence '{}' not found in collection {} ({})",
-                    sequence_name, collection_digest, e
-                ))
+                let known = self.store.member_by_name(collection_digest, sequence_name).is_ok();
+                read_error(known, &format!("'{sequence_name}' in collection {collection_digest}"), e)
             })
     }
 
@@ -4203,11 +4219,8 @@ impl PyReadonlyRefgetStore {
     }
 
     /// Resolve a sequence alias and return the loaded sequence record.
-    fn get_sequence_by_alias(&self, namespace: &str, alias: &str) -> Option<PySequenceRecord> {
-        self.store
-            .get_sequence_by_alias(namespace, alias)
-            .ok()
-            .map(|record| PySequenceRecord::from(record.clone()))
+    fn get_sequence_by_alias(&self, namespace: &str, alias: &str) -> PyResult<Option<PySequenceRecord>> {
+        sequence_by_alias(&self.store, namespace, alias)
     }
 
     /// Reverse lookup: find all aliases pointing to this sequence digest.

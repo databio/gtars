@@ -321,11 +321,16 @@ pub fn add_fasta_store(
 pub fn get_sequence_store(store_ptr: Robj, digest: &str) -> extendr_api::Result<Robj> {
     let digest = strip_sq_prefix(digest);
     with_store!(store_ptr, store, {
-        if let Ok(record) = store.get_sequence(digest) {
-            Ok(record_to_list(record.clone()).into())
-        } else {
-            Ok(Robj::from(())) // NULL
+        store
+            .load_sequence_index()
+            .map_err(|e| extendr_api::Error::Other(format!("{e:#}")))?;
+        if store.sequence_view(digest).is_none() {
+            return Ok(Robj::from(())); // NULL
         }
+        store
+            .get_sequence(digest)
+            .map(|record| record_to_list(record).into())
+            .map_err(|e| format!("Error reading sequence: {e:#}").into())
     })
 }
 
@@ -341,12 +346,15 @@ pub fn get_sequence_by_name_store(
 ) -> extendr_api::Result<Robj> {
     let collection_digest = strip_sq_prefix(collection_digest);
     with_store!(store_ptr, store, {
-        let result = store.get_sequence_by_name(collection_digest, sequence_name);
-        if let Ok(record) = result {
-            Ok(record_to_list(record).into())
-        } else {
-            Ok(Robj::from(())) // NULL
+        let loaded = store.is_collection_loaded(collection_digest)
+            || store.load_collection(collection_digest).is_ok();
+        if !loaded || store.member_by_name(collection_digest, sequence_name).is_err() {
+            return Ok(Robj::from(())); // NULL
         }
+        store
+            .get_sequence_by_name(collection_digest, sequence_name)
+            .map(|record| record_to_list(record).into())
+            .map_err(|e| format!("Error reading sequence: {e:#}").into())
     })
 }
 
@@ -546,8 +554,9 @@ pub fn iter_collections_store(store_ptr: Robj) -> extendr_api::Result<Robj> {
     with_store!(store_ptr, store, {
         let collections: Vec<Robj> = store
             .iter_collections()
-            .map(|coll| sequence_collection_to_list(coll).into())
-            .collect();
+            .map(|coll| coll.map(|c| sequence_collection_to_list(c).into()))
+            .collect::<anyhow::Result<_>>()
+            .map_err(|e| extendr_api::Error::Other(format!("{e:#}")))?;
         Ok(collections.into())
     })
 }
@@ -559,8 +568,9 @@ pub fn iter_sequences_store(store_ptr: Robj) -> extendr_api::Result<Robj> {
     with_store!(store_ptr, store, {
         let sequences: Vec<Robj> = store
             .iter_sequences()
-            .map(|rec| record_to_list(rec).into())
-            .collect();
+            .map(|rec| rec.map(|r| record_to_list(r).into()))
+            .collect::<anyhow::Result<_>>()
+            .map_err(|e| extendr_api::Error::Other(format!("{e:#}")))?;
         Ok(sequences.into())
     })
 }

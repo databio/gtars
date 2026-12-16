@@ -6,6 +6,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### RefgetStore (`gtars-refget`)
+- Fix sequences of one or two letters that read back wrong (#285). gtars used to work out from the number of bytes whether a sequence was packed, which fails when the packed form is as long as the letters: one-letter DNA and one- or two-letter protein. No published store is known to hold wrong bytes, because the FASTA import never guessed
+- Breaking: a `SequenceRecord` always holds the plain letters of its sequence, whatever the mode of the store it came from. `get_sequence`, `get_sequence_by_name`, `get_collection`, `iter_sequences` and `iter_collections` unpack loaded sequences, so use `sequence_view`, `member_by_name`, `collection_members` or `is_sequence_loaded` when you need only metadata. `loaded_bytes` still returns the stored form
+- Breaking: `add_sequence_record` takes plain letters only, and refuses a record whose data is not one byte per letter. Use the new `add_encoded_sequence` to add bytes that are already packed
+- Copying records between stores of different modes now works. Adding a record from an Encoded or Zstd store to another store used to save packed or compressed bytes as letters
+- Breaking: `iter_sequences` and `iter_collections` yield a `Result`. Stored bytes that cannot be unpacked are now an error, not wrong letters or a missing sequence
+
+### VRS (`gtars-vrs`)
+- Computing VRS IDs from a Zstd store is now an error that names the cause; it used to read the compressed bytes as bases. A one-base sequence in a Raw store now gives the right ID
+
+### Python bindings (`gtars` PyPI package)
+- `SequenceRecord.sequence` is now always the letters of the sequence, never packed bytes
+- Breaking: `get_sequence` and `get_sequence_by_name` raise `OSError`, not `KeyError`, when the store has the sequence but cannot read its bytes, and `get_sequence_by_alias` raises it instead of returning `None`
+
+### R bindings (R `gtars`)
+- `get_sequence` and `get_sequence_by_name` raise an error, instead of returning `NULL`, when the store has the sequence but cannot read its bytes
+
 ### Transcripts (`gtars-refget`)
 - A gene symbol now resolves to the exact MANE Select transcript. Before, every version of a transcript counted as MANE Select, and so did MANE Plus Clinical transcripts, so a name such as `KRAS:c.35G>A` could use another transcript and give a wrong position or VRS ID. Rebuild `.reftx` files made with `load_mane_summary`. HGVS names that give a transcript accession were not affected
 - A gene whose exact MANE Select version is not in the transcript file is now reported as having no MANE Select transcript, instead of using another version

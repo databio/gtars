@@ -91,9 +91,10 @@ fn resolve(
     do_load: bool,
 ) -> anyhow::Result<HashMap<String, String>> {
     let mut map = HashMap::new();
+    store.load_collection(coll_digest)?;
     for chrom in unique {
-        let digest = match store.get_sequence_by_name(coll_digest, chrom) {
-            Ok(rec) => rec.metadata().sha512t24u.clone(),
+        let digest = match store.member_by_name(coll_digest, chrom) {
+            Ok(m) => m.seq().sha512t24u().to_string(),
             Err(_) => continue,
         };
         if do_load {
