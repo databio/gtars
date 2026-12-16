@@ -7,6 +7,7 @@
 use std::time::Instant;
 
 use gtars_refget::store::RefgetStore;
+use gtars_vrs::VrsVersion;
 use gtars_vrs::vcf::compute_vrs_ids_streaming;
 
 fn peak_rss_mb() -> f64 {
@@ -61,7 +62,7 @@ fn main() {
     // Step 2: Stream VRS IDs from VCF (suppress output for speed)
     eprintln!("\nProcessing VCF: {}", vcf_path);
     let t1 = Instant::now();
-    let count = compute_vrs_ids_streaming(&mut store, collection_digest, vcf_path, |_r| {
+    let count = compute_vrs_ids_streaming(&mut store, collection_digest, vcf_path, VrsVersion::V2_0, |_r| {
         // suppress output for benchmark
     })
     .expect("Failed to compute VRS IDs");

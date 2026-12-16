@@ -45,6 +45,7 @@ use std::collections::HashMap;
 
 use gtars_refget::digest::digest_sequence;
 use gtars_refget::store::RefgetStore;
+use gtars_vrs::VrsVersion;
 use gtars_vrs::hgvs::ast::ReferenceType;
 use gtars_vrs::hgvs::bridge::hgvs_str_to_vrs_id_readonly;
 use gtars_vrs::hgvs::parser::parse;
@@ -77,6 +78,13 @@ fn build_single_seq_store(
     Ok((store, name_to_digest))
 }
 
+/// Parse an optional JS `vrs_version` argument; omitted means VRS 2.0.
+pub(crate) fn parse_vrs_version(version: Option<String>) -> Result<VrsVersion, JsValue> {
+    version.map_or(Ok(VrsVersion::default()), |v| {
+        v.parse().map_err(|e: String| JsValue::from_str(&e))
+    })
+}
+
 /// Convert a genomic (`g.`) HGVS string into a GA4GH VRS allele identifier.
 ///
 /// This is the zero-transcript convenience path: it uses a
@@ -93,6 +101,8 @@ fn build_single_seq_store(
 /// * `sequence_bases` - The reference bases for `sequence_name`. To produce a
 ///   canonical VRS id these must be the full bases of the referenced sequence,
 ///   so the computed refget digest matches the true reference.
+/// * `vrs_version` - VRS version the identifier follows: `"1.0"` to `"1.3"`,
+///   `"2.0"` (the default when omitted) or `"2.1"`.
 ///
 /// # Returns
 /// The canonical `ga4gh:VA.<digest>` identifier, or a `JsValue` error string.
@@ -101,7 +111,9 @@ pub fn hgvs_to_vrs_id(
     hgvs: &str,
     sequence_name: &str,
     sequence_bases: &str,
+    vrs_version: Option<String>,
 ) -> Result<String, JsValue> {
+    let version = parse_vrs_version(vrs_version)?;
     let (store, name_to_digest) = build_single_seq_store(sequence_name, sequence_bases)?;
     // The readonly bridge resolves a `g.` variant's accession against this map
     // and looks the resulting raw digest up in the store.
@@ -110,6 +122,7 @@ pub fn hgvs_to_vrs_id(
         &NoTranscriptProvider,
         &store,
         &name_to_digest,
+        version,
     )
     // NOTE: warnings (`Bridged::warnings`) are dropped at the WASM boundary;
     // surfacing them to JS is out of scope. Mirrors the Python FFI.
@@ -142,19 +155,24 @@ pub fn hgvs_to_vrs_id(
 ///   `"chr7"`).
 /// * `sequence_bases` - The reference bases for that chromosome.
 /// * `transcripts` - A loaded [`TranscriptStore`](crate::transcripts::TranscriptStore).
+/// * `vrs_version` - VRS version the identifier follows: `"1.0"` to `"1.3"`,
+///   `"2.0"` (the default when omitted) or `"2.1"`.
 #[wasm_bindgen]
 pub fn hgvs_to_vrs_id_with_transcripts(
     hgvs: &str,
     sequence_name: &str,
     sequence_bases: &str,
     transcripts: &TranscriptStore,
+    vrs_version: Option<String>,
 ) -> Result<String, JsValue> {
+    let version = parse_vrs_version(vrs_version)?;
     let (store, name_to_digest) = build_single_seq_store(sequence_name, sequence_bases)?;
     hgvs_str_to_vrs_id_readonly(
         hgvs,
         transcripts.provider(),
         &store,
         &name_to_digest,
+        version,
     )
     // NOTE: warnings (`Bridged::warnings`) are dropped at the WASM boundary;
     // surfacing them to JS is out of scope. Mirrors the Python FFI.
@@ -224,7 +242,7 @@ mod tests {
     #[wasm_bindgen_test]
     fn g_substitution_matches_native_vrs_id() {
         // chrF[5] (1-based pos 6) = 'C'. Sub C>T.
-        let id = hgvs_to_vrs_id("chrF:g.6C>T", CHR_F_NAME, CHR_F_BASES)
+        let id = hgvs_to_vrs_id("chrF:g.6C>T", CHR_F_NAME, CHR_F_BASES, None)
             .expect("conversion should succeed");
         // Not just well-formed (`ga4gh:VA.`) — byte-identical to the native result.
         assert_eq!(id, GOLDEN_CHRF_G6CT_VRS_ID);
@@ -236,7 +254,7 @@ mod tests {
         // (no transcript store). The transcript-aware path is covered by
         // `transcripts::tests::c_variant_resolves_via_transcript_store`, which
         // RESOLVES a c. input through `hgvs_to_vrs_id_with_transcripts`.
-        let res = hgvs_to_vrs_id("NM_000546.6:c.215C>G", CHR_F_NAME, CHR_F_BASES);
+        let res = hgvs_to_vrs_id("NM_000546.6:c.215C>G", CHR_F_NAME, CHR_F_BASES, None);
         assert!(
             res.is_err(),
             "c. variant should be rejected without a transcript store"

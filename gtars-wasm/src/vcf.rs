@@ -44,6 +44,8 @@ use crate::refget::RefgetStore;
 /// * `vcf_text` - The VCF contents as text (already decompressed; the caller
 ///   inflates `.vcf.gz` in JS).
 /// * `on_result` - A JS callback `(chrom, pos, ref, alt, vrs_id)`.
+/// * `vrs_version` - VRS version the identifiers follow: `"1.0"` to `"1.3"`,
+///   `"2.0"` (the default when omitted) or `"2.1"`.
 ///
 /// # Errors
 /// Returns a `JsValue` error string if reference normalization fails for a
@@ -54,7 +56,9 @@ pub fn vcf_to_vrs_ids(
     store: &RefgetStore,
     vcf_text: &str,
     on_result: &js_sys::Function,
+    vrs_version: Option<String>,
 ) -> Result<usize, JsValue> {
+    let version = crate::hgvs::parse_vrs_version(vrs_version)?;
     let this = JsValue::null();
     // First JS callback error is captured and surfaced after the loop unwinds.
     let mut callback_err: Option<JsValue> = None;
@@ -64,6 +68,7 @@ pub fn vcf_to_vrs_ids(
         store.inner_readonly(),
         store.name_to_digest(),
         reader,
+        version,
         |r: VrsResult| {
             if callback_err.is_some() {
                 return; // already failed; stop calling out to JS
@@ -163,7 +168,7 @@ chrF\t10\t.\tA\t.\t.\t.\t.
             as Box<dyn FnMut(String, f64, String, String, String)>);
         let func: &js_sys::Function = cb.as_ref().unchecked_ref();
 
-        let count = vcf_to_vrs_ids(&store, vcf, func).expect("vcf_to_vrs_ids");
+        let count = vcf_to_vrs_ids(&store, vcf, func, None).expect("vcf_to_vrs_ids");
 
         assert_eq!(count, 1, "only the C>T row yields a result");
         assert_eq!(ids.borrow().len(), 1);
@@ -185,7 +190,7 @@ chrF\t10\t.\tA\t.\t.\t.\t.
             as Box<dyn FnMut(String, f64, String, String, String)>);
         let func: &js_sys::Function = noop.as_ref().unchecked_ref();
 
-        let count = vcf_to_vrs_ids(&store, vcf, func).expect("vcf_to_vrs_ids");
+        let count = vcf_to_vrs_ids(&store, vcf, func, None).expect("vcf_to_vrs_ids");
         assert_eq!(count, 0);
     }
 }

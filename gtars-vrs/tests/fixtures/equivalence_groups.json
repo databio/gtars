@@ -4,7 +4,7 @@
     "member_kind": "hgvs_g",
     "expression": "chr_synth:g.2060del",
     "transcript": "",
-    "expected_vrs_id": "ga4gh:VA.sMhqHWChcUpaiCuFyL3EAsfLhU0E-chn",
+    "expected_vrs_id": "ga4gh:VA.qegni0zQknpHvZZq5XchdFfHalIdVDxH",
     "notes": "genomic del"
   },
   {
@@ -12,7 +12,7 @@
     "member_kind": "hgvs_c",
     "expression": "NM_synth_fwd:c.10del",
     "transcript": "NM_synth_fwd",
-    "expected_vrs_id": "ga4gh:VA.sMhqHWChcUpaiCuFyL3EAsfLhU0E-chn",
+    "expected_vrs_id": "ga4gh:VA.qegni0zQknpHvZZq5XchdFfHalIdVDxH",
     "notes": "strand=+"
   },
   {
@@ -20,7 +20,7 @@
     "member_kind": "vcf",
     "expression": "chr_synth:2060:A:",
     "transcript": "",
-    "expected_vrs_id": "ga4gh:VA.sMhqHWChcUpaiCuFyL3EAsfLhU0E-chn",
+    "expected_vrs_id": "ga4gh:VA.qegni0zQknpHvZZq5XchdFfHalIdVDxH",
     "notes": ""
   },
   {
@@ -28,7 +28,7 @@
     "member_kind": "hgvs_g",
     "expression": "chr_synth:g.2060_2061del",
     "transcript": "",
-    "expected_vrs_id": "ga4gh:VA.FAr4ZgrfueE7gmmhtse2bcy6AXgEbom-",
+    "expected_vrs_id": "ga4gh:VA.CsCWUPtIeQ_BTVLoOJGK8f1GXh29ZGMK",
     "notes": "genomic del"
   },
   {
@@ -36,7 +36,7 @@
     "member_kind": "hgvs_c",
     "expression": "NM_synth_fwd:c.10_11del",
     "transcript": "NM_synth_fwd",
-    "expected_vrs_id": "ga4gh:VA.FAr4ZgrfueE7gmmhtse2bcy6AXgEbom-",
+    "expected_vrs_id": "ga4gh:VA.CsCWUPtIeQ_BTVLoOJGK8f1GXh29ZGMK",
     "notes": "strand=+"
   },
   {
@@ -44,7 +44,7 @@
     "member_kind": "vcf",
     "expression": "chr_synth:2060:AC:",
     "transcript": "",
-    "expected_vrs_id": "ga4gh:VA.FAr4ZgrfueE7gmmhtse2bcy6AXgEbom-",
+    "expected_vrs_id": "ga4gh:VA.CsCWUPtIeQ_BTVLoOJGK8f1GXh29ZGMK",
     "notes": ""
   },
   {
@@ -52,7 +52,7 @@
     "member_kind": "hgvs_g",
     "expression": "chr_synth:g.2060_2062del",
     "transcript": "",
-    "expected_vrs_id": "ga4gh:VA.iqPUFWL3Hn198eR-GMgRaiDnQeCN80FX",
+    "expected_vrs_id": "ga4gh:VA.vsbrexi1slOky-fX-MBNkUG6nbQ1zfwO",
     "notes": "genomic del"
   },
   {
@@ -60,7 +60,7 @@
     "member_kind": "hgvs_c",
     "expression": "NM_synth_fwd:c.10_12del",
     "transcript": "NM_synth_fwd",
-    "expected_vrs_id": "ga4gh:VA.iqPUFWL3Hn198eR-GMgRaiDnQeCN80FX",
+    "expected_vrs_id": "ga4gh:VA.vsbrexi1slOky-fX-MBNkUG6nbQ1zfwO",
     "notes": "strand=+"
   },
   {
@@ -68,7 +68,7 @@
     "member_kind": "vcf",
     "expression": "chr_synth:2060:ACC:",
     "transcript": "",
-    "expected_vrs_id": "ga4gh:VA.iqPUFWL3Hn198eR-GMgRaiDnQeCN80FX",
+    "expected_vrs_id": "ga4gh:VA.vsbrexi1slOky-fX-MBNkUG6nbQ1zfwO",
     "notes": ""
   },
   {
@@ -76,7 +76,7 @@
     "member_kind": "hgvs_g",
     "expression": "chr_synth:g.2070_2071insG",
     "transcript": "",
-    "expected_vrs_id": "ga4gh:VA.vu6i1qzK_PYyQbWZS3ML0xW6WAgUmgFc",
+    "expected_vrs_id": "ga4gh:VA.TEsKEKFiJKuvjGENIQB1PurteF61msfw",
     "notes": "genomic ins"
   },
   {
@@ -84,7 +84,7 @@
     "member_kind": "hgvs_c",
     "expression": "NM_synth_fwd:c.20_21insG",
     "transcript": "NM_synth_fwd",
-    "expected_vrs_id": "ga4gh:VA.vu6i1qzK_PYyQbWZS3ML0xW6WAgUmgFc",
+    "expected_vrs_id": "ga4gh:VA.TEsKEKFiJKuvjGENIQB1PurteF61msfw",
     "notes": "strand=+"
   },
   {
@@ -92,7 +92,7 @@
     "member_kind": "vcf",
     "expression": "chr_synth:2071::G",
     "transcript": "",
-    "expected_vrs_id": "ga4gh:VA.vu6i1qzK_PYyQbWZS3ML0xW6WAgUmgFc",
+    "expected_vrs_id": "ga4gh:VA.TEsKEKFiJKuvjGENIQB1PurteF61msfw",
     "notes": ""
   },
   {
@@ -172,7 +172,7 @@
     "member_kind": "hgvs_g",
     "expression": "chr_synth:g.1610del",
     "transcript": "",
-    "expected_vrs_id": "ga4gh:VA.Qp01eoV9BQ7xv09wXBNJnVKu5MzFJaZz",
+    "expected_vrs_id": "ga4gh:VA.nPGF41mzwJi5Llry4uuUOl2PoXQ1ZtSH",
     "notes": "genomic del"
   },
   {
@@ -180,7 +180,7 @@
     "member_kind": "vcf",
     "expression": "chr_synth:1610:T:",
     "transcript": "",
-    "expected_vrs_id": "ga4gh:VA.Qp01eoV9BQ7xv09wXBNJnVKu5MzFJaZz",
+    "expected_vrs_id": "ga4gh:VA.nPGF41mzwJi5Llry4uuUOl2PoXQ1ZtSH",
     "notes": ""
   },
   {
@@ -188,7 +188,7 @@
     "member_kind": "hgvs_g",
     "expression": "chr_synth:g.1620_1621del",
     "transcript": "",
-    "expected_vrs_id": "ga4gh:VA.w_tNRRQ_s0J5CAQBeSEMVF3o07CwGflo",
+    "expected_vrs_id": "ga4gh:VA.i4ZsyMR_qIh83lghqmxxLprFGwnh7-vU",
     "notes": "genomic del"
   },
   {
@@ -196,7 +196,7 @@
     "member_kind": "vcf",
     "expression": "chr_synth:1620:AT:",
     "transcript": "",
-    "expected_vrs_id": "ga4gh:VA.w_tNRRQ_s0J5CAQBeSEMVF3o07CwGflo",
+    "expected_vrs_id": "ga4gh:VA.i4ZsyMR_qIh83lghqmxxLprFGwnh7-vU",
     "notes": ""
   },
   {
@@ -204,7 +204,7 @@
     "member_kind": "hgvs_g",
     "expression": "chr_synth:g.1810dup",
     "transcript": "",
-    "expected_vrs_id": "ga4gh:VA.HHMN7TUoOvU874HKBK_Bh2lnbRZ8KHrS",
+    "expected_vrs_id": "ga4gh:VA.2T5LdwpOSR89syJ7usjgJov6_TrAe6Gm",
     "notes": "genomic dup"
   },
   {
@@ -212,7 +212,7 @@
     "member_kind": "vcf",
     "expression": "chr_synth:1810:A:AA",
     "transcript": "",
-    "expected_vrs_id": "ga4gh:VA.HHMN7TUoOvU874HKBK_Bh2lnbRZ8KHrS",
+    "expected_vrs_id": "ga4gh:VA.2T5LdwpOSR89syJ7usjgJov6_TrAe6Gm",
     "notes": ""
   },
   {
@@ -220,7 +220,7 @@
     "member_kind": "hgvs_g",
     "expression": "chr_synth:g.1830_1832dup",
     "transcript": "",
-    "expected_vrs_id": "ga4gh:VA.fCaTAIfCPQsNTEF2K13ALO0UDCxcerdj",
+    "expected_vrs_id": "ga4gh:VA.UMG1AhHIQSgFUM4kG6ZviXexsbSL2UcQ",
     "notes": "genomic dup"
   },
   {
@@ -228,7 +228,7 @@
     "member_kind": "vcf",
     "expression": "chr_synth:1830:CGT:CGTCGT",
     "transcript": "",
-    "expected_vrs_id": "ga4gh:VA.fCaTAIfCPQsNTEF2K13ALO0UDCxcerdj",
+    "expected_vrs_id": "ga4gh:VA.UMG1AhHIQSgFUM4kG6ZviXexsbSL2UcQ",
     "notes": ""
   },
   {
@@ -236,7 +236,7 @@
     "member_kind": "hgvs_g",
     "expression": "chr_synth:g.2500=",
     "transcript": "",
-    "expected_vrs_id": "ga4gh:VA.zPutTnLzi1YtmVZTEIsFVLKZBbgDoZpz",
+    "expected_vrs_id": "ga4gh:VA.b75JzVbc3rnl-LM2otwSZCa5nqDnL1el",
     "notes": "genomic identity"
   },
   {
@@ -244,7 +244,7 @@
     "member_kind": "vcf",
     "expression": "chr_synth:2500:T:T",
     "transcript": "",
-    "expected_vrs_id": "ga4gh:VA.zPutTnLzi1YtmVZTEIsFVLKZBbgDoZpz",
+    "expected_vrs_id": "ga4gh:VA.b75JzVbc3rnl-LM2otwSZCa5nqDnL1el",
     "notes": ""
   },
   {
@@ -252,7 +252,7 @@
     "member_kind": "hgvs_g",
     "expression": "chr_synth:g.4500=",
     "transcript": "",
-    "expected_vrs_id": "ga4gh:VA.j7rYn6ydhGcuXGBRFNXeHD0O21D-X1_k",
+    "expected_vrs_id": "ga4gh:VA.J4jXQ0AFcWWFkeNL5Y4yQbjlaN6GlwO3",
     "notes": "genomic identity"
   },
   {
@@ -260,7 +260,7 @@
     "member_kind": "vcf",
     "expression": "chr_synth:4500:G:G",
     "transcript": "",
-    "expected_vrs_id": "ga4gh:VA.j7rYn6ydhGcuXGBRFNXeHD0O21D-X1_k",
+    "expected_vrs_id": "ga4gh:VA.J4jXQ0AFcWWFkeNL5Y4yQbjlaN6GlwO3",
     "notes": ""
   },
   {
@@ -388,7 +388,7 @@
     "member_kind": "hgvs_g",
     "expression": "chr_synth:g.6141del",
     "transcript": "",
-    "expected_vrs_id": "ga4gh:VA.qfNnSZZAg2rMjqwkyc4FjDrN_jK1ryoX",
+    "expected_vrs_id": "ga4gh:VA.EFBLTsRits_TvgjHS3dmd-buu0w5ypHy",
     "notes": "genomic del"
   },
   {
@@ -396,7 +396,7 @@
     "member_kind": "hgvs_c",
     "expression": "NM_synth_rev:c.10del",
     "transcript": "NM_synth_rev",
-    "expected_vrs_id": "ga4gh:VA.qfNnSZZAg2rMjqwkyc4FjDrN_jK1ryoX",
+    "expected_vrs_id": "ga4gh:VA.EFBLTsRits_TvgjHS3dmd-buu0w5ypHy",
     "notes": "strand=-"
   },
   {
@@ -404,7 +404,7 @@
     "member_kind": "vcf",
     "expression": "chr_synth:6141:G:",
     "transcript": "",
-    "expected_vrs_id": "ga4gh:VA.qfNnSZZAg2rMjqwkyc4FjDrN_jK1ryoX",
+    "expected_vrs_id": "ga4gh:VA.EFBLTsRits_TvgjHS3dmd-buu0w5ypHy",
     "notes": ""
   },
   {
@@ -412,7 +412,7 @@
     "member_kind": "hgvs_g",
     "expression": "chr_synth:g.6139_6141del",
     "transcript": "",
-    "expected_vrs_id": "ga4gh:VA.I1lTpoWZ1oLyuxwBilCHOOKVDPBXNqbX",
+    "expected_vrs_id": "ga4gh:VA.bgFg5V3uwQyg0TIBCPpkppAe3own1ZNz",
     "notes": "genomic del"
   },
   {
@@ -420,7 +420,7 @@
     "member_kind": "hgvs_c",
     "expression": "NM_synth_rev:c.10_12del",
     "transcript": "NM_synth_rev",
-    "expected_vrs_id": "ga4gh:VA.I1lTpoWZ1oLyuxwBilCHOOKVDPBXNqbX",
+    "expected_vrs_id": "ga4gh:VA.bgFg5V3uwQyg0TIBCPpkppAe3own1ZNz",
     "notes": "strand=-"
   },
   {
@@ -428,7 +428,7 @@
     "member_kind": "vcf",
     "expression": "chr_synth:6139:ACG:",
     "transcript": "",
-    "expected_vrs_id": "ga4gh:VA.I1lTpoWZ1oLyuxwBilCHOOKVDPBXNqbX",
+    "expected_vrs_id": "ga4gh:VA.bgFg5V3uwQyg0TIBCPpkppAe3own1ZNz",
     "notes": ""
   },
   {

@@ -11,12 +11,13 @@
 //!
 //! ```ignore
 //! // BRAF V600E -> VRS ID
-//! use gtars_vrs::hgvs_str_to_vrs_id;
+//! use gtars_vrs::{VrsVersion, hgvs_str_to_vrs_id};
 //! let bridged = hgvs_str_to_vrs_id(
 //!     "NM_004333.6:c.1799T>A",
 //!     &provider,
 //!     &mut refget,
 //!     "ga4gh:SQ.collection_digest",
+//!     VrsVersion::V2_0,
 //! )?;
 //! assert!(bridged.value.starts_with("ga4gh:VA."));
 //! ```
@@ -44,10 +45,8 @@ use thiserror::Error;
 use crate::digest::DigestWriter;
 use crate::hgvs::ast::{Datum, Edit, HgvsVariant, LocationRange, Position, ReferenceType};
 use crate::hgvs::parser::parse;
-use crate::models::{Allele, AlleleState, SequenceLocation, SequenceReference};
-use crate::normalize::{
-    NormalizeError, RefSeq, RefView, normalize_ref, ref_view_for as ref_view_for_inner,
-};
+use crate::models::{Allele, AlleleState, SequenceLocation, SequenceReference, VrsVersion};
+use crate::normalize::{NormalizeError, RefSeq, StoreRefSeq, normalize_ref};
 use crate::provider::{ProviderError, TranscriptProvider};
 
 /// Errors raised by the HGVS-to-VRS bridge.
@@ -121,23 +120,47 @@ pub struct Bridged<T> {
 
 // ── Public API ──────────────────────────────────────────────────────────
 
-/// Build a [`RefView`] over a sequence's resident bytes, decoding on the fly
-/// (thin wrapper around [`crate::normalize::ref_view_for`] that maps any failure
-/// to [`BridgeError::UnknownChrom`] with the chromosome name for context).
-fn ref_view_for<'a>(
+/// Build a [`StoreRefSeq`] that reads the sequence's bases from the store on
+/// demand (thin wrapper around [`StoreRefSeq::new`] that maps an unknown
+/// digest to [`BridgeError::UnknownChrom`] with the chromosome name for
+/// context).
+fn store_ref_seq<'a>(
     store: &'a ReadonlyRefgetStore,
     raw_digest: &str,
     chrom_name: &str,
-) -> Result<RefView<'a>, BridgeError> {
-    ref_view_for_inner(store, raw_digest)
+) -> Result<StoreRefSeq<'a>, BridgeError> {
+    StoreRefSeq::new(store, raw_digest)
         .map_err(|_| BridgeError::UnknownChrom(chrom_name.to_string()))
+}
+
+/// Return `result` of a step that read bases through `seq`, unless a fetch
+/// failed during it: then the step may have seen `N`s, so return the fetch
+/// error as [`BridgeError::Refget`] instead.
+fn checked<T>(seq: &StoreRefSeq<'_>, result: Result<T, BridgeError>) -> Result<T, BridgeError> {
+    match seq.take_error() {
+        Some(e) => Err(BridgeError::Refget(e)),
+        None => result,
+    }
+}
+
+/// Make sure the store can resolve `raw_digest` before bases are read. A
+/// remote store defers its sequence index until first use; a local store has
+/// it already, so this is a no-op there.
+#[cfg(feature = "filesystem")]
+fn ensure_sequence_known(refget: &mut RefgetStore, raw_digest: &str) -> Result<(), BridgeError> {
+    if refget.sequence_view(raw_digest).is_none() {
+        refget.load_sequence_index().map_err(BridgeError::Refget)?;
+    }
+    Ok(())
 }
 
 /// Convert a parsed HGVS variant into a (non-normalized) VRS [`Allele`].
 ///
-/// Resolves transcript coordinates via `provider` and reads reference bases
-/// directly from the encoded store (decoding on the fly). The returned Allele is
-/// in genomic orientation, suitable for normalization and digesting.
+/// Resolves transcript coordinates via `provider` and reads only the reference
+/// bases it needs from the store (a positioned read of the local `.seq`, or a
+/// range request for a remote store). The chromosome is never loaded. The
+/// returned Allele is in genomic orientation, suitable for normalization and
+/// digesting.
 #[cfg(feature = "filesystem")]
 pub fn hgvs_to_allele(
     variant: &HgvsVariant<'_>,
@@ -152,23 +175,25 @@ pub fn hgvs_to_allele(
         .get(&chrom_name)
         .ok_or_else(|| BridgeError::UnknownChrom(chrom_name.clone()))?
         .clone();
-    crate::vcf::ensure_resident(refget, &raw_digest).map_err(BridgeError::Refget)?;
-    let seq = ref_view_for(refget, &raw_digest, &chrom_name)?;
+    ensure_sequence_known(refget, &raw_digest)?;
+    let seq = store_ref_seq(refget, &raw_digest, &chrom_name)?;
     let mut warnings = Vec::new();
-    let parts = build_allele_parts(variant, provider, &chrom_name, &raw_digest, &seq, &mut warnings)?;
+    let parts = checked(&seq, build_allele_parts(variant, provider, &chrom_name, &raw_digest, &seq, &mut warnings))?;
     Ok(Bridged { value: parts.allele, warnings })
 }
 
 /// Parse + bridge + normalize + digest in one call.
 ///
 /// Returns the canonical `ga4gh:VA.<digest>` identifier matching what the
-/// equivalent VCF row would produce through `vcf.rs`.
+/// equivalent VCF row would produce through `vcf.rs`. Reads only the
+/// reference bases it needs; the chromosome is never loaded.
 #[cfg(feature = "filesystem")]
 pub fn hgvs_str_to_vrs_id(
     s: &str,
     provider: &dyn TranscriptProvider,
     refget: &mut RefgetStore,
     collection_digest: &str,
+    version: VrsVersion,
 ) -> Result<Bridged<String>, BridgeError> {
     let variant = parse(s)?;
     let name_to_digest =
@@ -178,16 +203,16 @@ pub fn hgvs_str_to_vrs_id(
         .get(&chrom_name)
         .ok_or_else(|| BridgeError::UnknownChrom(chrom_name.clone()))?
         .clone();
-    crate::vcf::ensure_resident(refget, &raw_digest).map_err(BridgeError::Refget)?;
-    let seq = ref_view_for(refget, &raw_digest, &chrom_name)?;
+    ensure_sequence_known(refget, &raw_digest)?;
+    let seq = store_ref_seq(refget, &raw_digest, &chrom_name)?;
     let mut warnings = Vec::new();
-    let parts = build_allele_parts(&variant, provider, &chrom_name, &raw_digest, &seq, &mut warnings)?;
-    let value = finalize_vrs_id(&parts, &seq)?;
+    let parts = checked(&seq, build_allele_parts(&variant, provider, &chrom_name, &raw_digest, &seq, &mut warnings))?;
+    let value = checked(&seq, finalize_vrs_id(&parts, &seq, version))?;
     Ok(Bridged { value, warnings })
 }
 
-/// Read-only store variant of [`hgvs_to_allele`]. Referenced sequences must be
-/// resident (Full/encoded) in the store; reference bases are decoded on the fly.
+/// Read-only store variant of [`hgvs_to_allele`]. Reference bases are read
+/// from the store on demand; nothing needs to be loaded first.
 pub fn hgvs_to_allele_readonly(
     variant: &HgvsVariant<'_>,
     provider: &dyn TranscriptProvider,
@@ -198,28 +223,30 @@ pub fn hgvs_to_allele_readonly(
     let raw_digest = name_to_digest
         .get(&chrom_name)
         .ok_or_else(|| BridgeError::UnknownChrom(chrom_name.clone()))?;
-    let seq = ref_view_for(refget, raw_digest, &chrom_name)?;
+    let seq = store_ref_seq(refget, raw_digest, &chrom_name)?;
     let mut warnings = Vec::new();
-    let parts = build_allele_parts(variant, provider, &chrom_name, raw_digest, &seq, &mut warnings)?;
+    let parts = checked(&seq, build_allele_parts(variant, provider, &chrom_name, raw_digest, &seq, &mut warnings))?;
     Ok(Bridged { value: parts.allele, warnings })
 }
 
-/// Read-only store variant of [`hgvs_str_to_vrs_id`].
+/// Read-only store variant of [`hgvs_str_to_vrs_id`]. Reference bases are
+/// read from the store on demand; nothing needs to be loaded first.
 pub fn hgvs_str_to_vrs_id_readonly(
     s: &str,
     provider: &dyn TranscriptProvider,
     refget: &ReadonlyRefgetStore,
     name_to_digest: &HashMap<String, String>,
+    version: VrsVersion,
 ) -> Result<Bridged<String>, BridgeError> {
     let variant = parse(s)?;
     let chrom_name = resolve_chrom_for_variant(&variant, provider, name_to_digest)?;
     let raw_digest = name_to_digest
         .get(&chrom_name)
         .ok_or_else(|| BridgeError::UnknownChrom(chrom_name.clone()))?;
-    let seq = ref_view_for(refget, raw_digest, &chrom_name)?;
+    let seq = store_ref_seq(refget, raw_digest, &chrom_name)?;
     let mut warnings = Vec::new();
-    let parts = build_allele_parts(&variant, provider, &chrom_name, raw_digest, &seq, &mut warnings)?;
-    let value = finalize_vrs_id(&parts, &seq)?;
+    let parts = checked(&seq, build_allele_parts(&variant, provider, &chrom_name, raw_digest, &seq, &mut warnings))?;
+    let value = checked(&seq, finalize_vrs_id(&parts, &seq, version))?;
     Ok(Bridged { value, warnings })
 }
 
@@ -275,11 +302,12 @@ pub fn hgvs_str_to_transcript_vrs_id_readonly(
     s: &str,
     genome: &ReadonlyRefgetStore,
     tx_store: &ReadonlyTxStore,
+    version: VrsVersion,
 ) -> Result<Bridged<String>, BridgeError> {
     let variant = parse(s)?;
     let mut warnings = Vec::new();
     let parts = build_transcript_allele_parts(&variant, genome, tx_store, &mut warnings)?;
-    let value = finalize_transcript_vrs_id(&parts)?;
+    let value = finalize_transcript_vrs_id(&parts, version)?;
     Ok(Bridged { value, warnings })
 }
 
@@ -519,18 +547,21 @@ fn compute_alt_transcript(edit: &Edit<'_>, actual_ref: &[u8]) -> Result<Vec<u8>,
 /// final `ga4gh:VA.<digest>` ID. Uses the SAME normalization the genome path
 /// uses, so the two paths are consistent up to the anchor.
 #[cfg(feature = "transcripts")]
-fn finalize_transcript_vrs_id(parts: &TranscriptAlleleParts) -> Result<String, BridgeError> {
+fn finalize_transcript_vrs_id(
+    parts: &TranscriptAlleleParts,
+    version: VrsVersion,
+) -> Result<String, BridgeError> {
     let norm = normalize_ref(
         parts.mrna.as_bytes(),
         parts.tx_start_ib,
         &parts.tx_ref_bytes,
         &parts.tx_alt_bytes,
     )?;
-    let norm_seq = std::str::from_utf8(&norm.allele).map_err(|_| {
-        BridgeError::InconsistentEdit("normalized allele is not valid UTF-8".to_string())
-    })?;
-    let mut writer = DigestWriter::new();
-    Ok(writer.allele_identifier_literal(&parts.refget_accession, norm.start, norm.end, norm_seq))
+    DigestWriter::new(version)
+        .normalized_allele_identifier(&parts.refget_accession, &norm)
+        .map_err(|_| {
+            BridgeError::InconsistentEdit("normalized allele is not valid UTF-8".to_string())
+        })
 }
 
 // ── Internals ───────────────────────────────────────────────────────────
@@ -914,13 +945,17 @@ fn edit_reference<'a>(edit: &'a Edit<'_>) -> Option<&'a str> {
 
 /// Normalize the parts and digest into the final `ga4gh:VA.<digest>` ID,
 /// reusing the already-fetched chromosome `seq` slice.
-fn finalize_vrs_id<R: RefSeq + ?Sized>(parts: &AlleleParts, seq: &R) -> Result<String, BridgeError> {
+fn finalize_vrs_id<R: RefSeq + ?Sized>(
+    parts: &AlleleParts,
+    seq: &R,
+    version: VrsVersion,
+) -> Result<String, BridgeError> {
     let norm = normalize_ref(seq, parts.start_ib, &parts.ref_bytes, &parts.alt_bytes)?;
-    let norm_seq = std::str::from_utf8(&norm.allele).map_err(|_| {
-        BridgeError::InconsistentEdit("normalized allele is not valid UTF-8".to_string())
-    })?;
-    let mut writer = DigestWriter::new();
-    Ok(writer.allele_identifier_literal(&parts.refget_accession, norm.start, norm.end, norm_seq))
+    DigestWriter::new(version)
+        .normalized_allele_identifier(&parts.refget_accession, &norm)
+        .map_err(|_| {
+            BridgeError::InconsistentEdit("normalized allele is not valid UTF-8".to_string())
+        })
 }
 
 #[cfg(test)]
@@ -985,6 +1020,7 @@ mod tests {
             &NoTranscriptProvider,
             &store,
             &name_to_digest,
+            VrsVersion::V2_0,
         )
         .unwrap()
         .value;
@@ -1116,7 +1152,7 @@ mod transcript_tests {
         let expected_acc = derived_mrna_digest(&genome, &tx_store, "NM_FWD.1");
         assert_eq!(allele.location.sequence_reference.refget_accession, expected_acc);
 
-        let id = hgvs_str_to_transcript_vrs_id_readonly("NM_FWD.1:c.6C>A", &genome, &tx_store)
+        let id = hgvs_str_to_transcript_vrs_id_readonly("NM_FWD.1:c.6C>A", &genome, &tx_store, VrsVersion::V2_0)
             .unwrap()
             .value;
         assert!(id.starts_with("ga4gh:VA."));
@@ -1134,7 +1170,7 @@ mod transcript_tests {
             .value;
         assert_eq!(allele_span(&allele), (2, 3));
         assert_eq!(allele_alt(&allele), "G");
-        let id = hgvs_str_to_transcript_vrs_id_readonly("NM_REV.1:c.3A>G", &genome, &tx_store)
+        let id = hgvs_str_to_transcript_vrs_id_readonly("NM_REV.1:c.3A>G", &genome, &tx_store, VrsVersion::V2_0)
             .unwrap()
             .value;
         assert!(id.starts_with("ga4gh:VA."));
@@ -1164,7 +1200,7 @@ mod transcript_tests {
             .value;
         assert_eq!(allele_span(&allele), (4, 6));
         assert_eq!(allele_alt(&allele), "");
-        let del_id = hgvs_str_to_transcript_vrs_id_readonly("NM_FWD.1:c.5_6del", &genome, &tx_store)
+        let del_id = hgvs_str_to_transcript_vrs_id_readonly("NM_FWD.1:c.5_6del", &genome, &tx_store, VrsVersion::V2_0)
             .unwrap()
             .value;
         assert!(del_id.starts_with("ga4gh:VA."));
@@ -1177,7 +1213,7 @@ mod transcript_tests {
         assert_eq!(allele_span(&allele_i), (5, 5));
         assert_eq!(allele_alt(&allele_i), "TT");
         let ins_id =
-            hgvs_str_to_transcript_vrs_id_readonly("NM_FWD.1:c.5_6insTT", &genome, &tx_store)
+            hgvs_str_to_transcript_vrs_id_readonly("NM_FWD.1:c.5_6insTT", &genome, &tx_store, VrsVersion::V2_0)
                 .unwrap()
                 .value;
         assert!(ins_id.starts_with("ga4gh:VA."));
@@ -1266,7 +1302,7 @@ mod transcript_tests {
         .unwrap()
         .value;
         let genome_id =
-            hgvs_str_to_vrs_id_readonly("NM_FWD.1:c.6C>A", &tx_store, &genome, &name_to_digest)
+            hgvs_str_to_vrs_id_readonly("NM_FWD.1:c.6C>A", &tx_store, &genome, &name_to_digest, VrsVersion::V2_0)
                 .unwrap()
                 .value;
 
@@ -1277,7 +1313,7 @@ mod transcript_tests {
         )
         .unwrap()
         .value;
-        let tx_id = hgvs_str_to_transcript_vrs_id_readonly("NM_FWD.1:c.6C>A", &genome, &tx_store)
+        let tx_id = hgvs_str_to_transcript_vrs_id_readonly("NM_FWD.1:c.6C>A", &genome, &tx_store, VrsVersion::V2_0)
             .unwrap()
             .value;
 

@@ -7,6 +7,7 @@ use std::io::Write;
 use std::time::Instant;
 
 use gtars_refget::store::{FastaImportOptions, RefgetStore};
+use gtars_vrs::VrsVersion;
 use gtars_vrs::hgvs::bridge::hgvs_str_to_vrs_id;
 use gtars_vrs::NoTranscriptProvider;
 
@@ -46,7 +47,7 @@ fn main() {
 
     // Warmup
     for case in &test_cases {
-        let _ = hgvs_str_to_vrs_id(case, &provider, &mut store, &collection_digest);
+        let _ = hgvs_str_to_vrs_id(case, &provider, &mut store, &collection_digest, VrsVersion::V2_0);
     }
 
     // Benchmark
@@ -56,7 +57,7 @@ fn main() {
     let start = Instant::now();
     for _ in 0..iterations {
         for case in &test_cases {
-            let _ = hgvs_str_to_vrs_id(case, &provider, &mut store, &collection_digest);
+            let _ = hgvs_str_to_vrs_id(case, &provider, &mut store, &collection_digest, VrsVersion::V2_0);
         }
     }
     let elapsed = start.elapsed();

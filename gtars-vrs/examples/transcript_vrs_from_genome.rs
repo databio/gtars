@@ -25,6 +25,7 @@ fn main() {
     use gtars_refget::store::RefgetStore;
     use gtars_refget::transcripts::{build_reftx_bytes_in_memory, ReadonlyTxStore};
     use gtars_refget::{mature_mrna_for_transcript, Exon, ManeStatus, Strand, Transcript};
+    use gtars_vrs::VrsVersion;
     use gtars_vrs::{
         allele_identifier, hgvs_str_to_transcript_vrs_id_readonly, Allele, AlleleState,
         SequenceLocation, SequenceReference,
@@ -101,7 +102,7 @@ fn main() {
     let tx_store = ReadonlyTxStore::from_bytes(tx_bytes).unwrap();
 
     let tx_vrs_id =
-        hgvs_str_to_transcript_vrs_id_readonly("NM_DEMO.1:n.6C>A", &store, &tx_store)
+        hgvs_str_to_transcript_vrs_id_readonly("NM_DEMO.1:n.6C>A", &store, &tx_store, VrsVersion::V2_0)
             .expect("transcript-anchored bridge")
             .value;
 

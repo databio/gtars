@@ -18,6 +18,7 @@ nav:
     - gtars-lola: lola.md
     - gtars-refget: refget.md
     - gtars-bbcache: bbcache.md
+    - gtars-vrs: vrs.md
   - Bindings:
     - Python:
       - Overview: python-overview.md

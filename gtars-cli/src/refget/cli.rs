@@ -1,4 +1,4 @@
-use clap::{Arg, ArgAction, Command};
+use clap::{Arg, ArgAction, ArgGroup, Command};
 
 pub const REFGET_CMD: &str = "refget";
 pub const REFGET_BUILD: &str = "build";
@@ -6,6 +6,7 @@ pub const REFGET_EXPORT: &str = "export";
 pub const REFGET_LOCK_STATUS: &str = "lock-status";
 pub const REFGET_VERIFY: &str = "verify";
 pub const REFGET_COMPACT: &str = "compact";
+pub const REFGET_CACHE: &str = "cache";
 
 pub fn create_refget_cli() -> Command {
     Command::new(REFGET_CMD)
@@ -251,6 +252,67 @@ pub fn create_refget_cli() -> Command {
                         .long("output")
                         .short('o')
                         .help("Write the report to this file instead of stdout"),
+                ),
+        )
+        .subcommand(
+            Command::new(REFGET_CACHE)
+                .about("Download sequences from a remote RefgetStore into a local cache directory, in parallel. Run once before starting workers that read them.")
+                .arg(
+                    Arg::new("store")
+                        .required(true)
+                        .help("Local cache directory for the remote store"),
+                )
+                .arg(
+                    Arg::new("remote")
+                        .long("remote")
+                        .required(true)
+                        .value_name("URL")
+                        .help("Base URL of the remote RefgetStore"),
+                )
+                .arg(
+                    Arg::new("digest")
+                        .long("digest")
+                        .short('d')
+                        .num_args(1..)
+                        .help("Cache these sequence digest(s) (sha512t24u or md5, 'SQ.' prefix optional)"),
+                )
+                .arg(
+                    Arg::new("digest_file")
+                        .long("digest-file")
+                        .value_name("FILE")
+                        .help("Cache the sequence digests listed in FILE, one per line (blank lines skipped)"),
+                )
+                .arg(
+                    Arg::new("collection")
+                        .long("collection")
+                        .short('c')
+                        .help("Cache every sequence of this collection: a digest, or NAMESPACE:ALIAS"),
+                )
+                .arg(
+                    Arg::new("all")
+                        .long("all")
+                        .action(ArgAction::SetTrue)
+                        .help("Cache every sequence in the store"),
+                )
+                .group(
+                    ArgGroup::new("selection")
+                        .args(["digest", "digest_file", "collection", "all"])
+                        .required(true)
+                        .multiple(false),
+                )
+                .arg(
+                    Arg::new("jobs")
+                        .long("jobs")
+                        .short('j')
+                        .value_parser(clap::value_parser!(usize))
+                        .default_value("0")
+                        .help("Parallel downloads (0 = auto, 8)"),
+                )
+                .arg(
+                    Arg::new("json")
+                        .long("json")
+                        .action(ArgAction::SetTrue)
+                        .help("Print the report as JSON to stdout"),
                 ),
         )
 }

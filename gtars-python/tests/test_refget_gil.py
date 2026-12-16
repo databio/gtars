@@ -122,6 +122,38 @@ def test_remote_fetch_releases_gil(tmp_path):
         server.server_close()
 
 
+def test_cache_sequences_releases_gil(tmp_path):
+    """cache_sequences downloads into the cache without holding the GIL."""
+    served = tmp_path / "served"
+    fasta = tmp_path / "a.fa"
+    fasta.write_text(">chr1\nACGTACGTAC\n>chr2\nGGCCGGCC\n")
+    writer = RefgetStore.on_disk(str(served))
+    writer.add_sequence_collection_from_fasta(str(fasta))
+    writer.write()
+    digests = [m.sha512t24u for m in writer.list_sequences()]
+
+    handler = functools.partial(SlowHandler, directory=str(served))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        cache = tmp_path / "cache"
+        store = RefgetStore.open_remote(str(cache), url)
+        report = assert_releases_gil(
+            lambda: store.cache_sequences(digests + [digests[0], "SQ.bogus"], jobs=2)
+        )
+        assert (report.requested, report.distinct) == (4, 2)
+        assert (report.already_cached, report.cached) == (0, 2)
+        assert [d for d, _ in report.failed] == ["SQ.bogus"]
+        assert len(list(cache.glob("sequences/**/*.seq"))) == 2
+
+        again = store.cache_sequences(digests)
+        assert (again.already_cached, again.cached) == (2, 0) and again.is_ok()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_threads_share_one_store(big_fasta, tmp_path):
     """Threads using one store take turns: no deadlock, no 'Already borrowed'
     error, and every read sees correct data while a slow import runs."""

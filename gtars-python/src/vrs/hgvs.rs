@@ -490,6 +490,8 @@ pub fn parse_hgvs(py: Python<'_>, s: &str) -> PyResult<HgvsVariantPy> {
 ///     provider (gtars.reftx.ReftxProvider): Transcript provider.
 ///     refget (gtars.refget.RefgetStore): Mutable RefgetStore.
 ///     collection_digest (str): Sequence collection digest (level-0).
+///     vrs_version (str): VRS version the identifier follows: "1.0" to "1.3",
+///         "2.0" (default) or "2.1".
 ///
 /// Returns:
 ///     str: VRS allele identifier (`ga4gh:VA.<digest>`).
@@ -497,21 +499,23 @@ pub fn parse_hgvs(py: Python<'_>, s: &str) -> PyResult<HgvsVariantPy> {
 /// Raises:
 ///     HgvsError: parse, mapping, or refget failure.
 #[pyfunction]
-#[pyo3(signature = (hgvs_str, provider, refget, collection_digest))]
+#[pyo3(signature = (hgvs_str, provider, refget, collection_digest, vrs_version = "2.0"))]
 pub fn hgvs_to_vrs_id(
     py: Python<'_>,
     hgvs_str: &str,
     provider: &crate::reftx::ReftxProviderPy,
     refget: &crate::refget::PyRefgetStore,
     collection_digest: &str,
+    vrs_version: &str,
 ) -> PyResult<String> {
+    let version = super::parse_vrs_version(vrs_version)?;
     let s = hgvs_str.to_string();
     let coll = collection_digest.to_string();
     let prov = provider.inner.clone();
     // NOTE: warnings are currently dropped at the FFI boundary; surfacing them
     // to Python is out of scope for this change.
     refget.with_store(py, |store| {
-        gtars_vrs::hgvs::bridge::hgvs_str_to_vrs_id(&s, &prov, store, &coll)
+        gtars_vrs::hgvs::bridge::hgvs_str_to_vrs_id(&s, &prov, store, &coll, version)
     })
     .map(|b| b.value)
     .map_err(map_hgvs_err)

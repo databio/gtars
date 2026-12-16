@@ -93,18 +93,41 @@ pub(crate) fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<()> {
 /// payloads across a power loss is provided by the index commit that
 /// references them, which does fsync, so the window is the same as before.
 pub(crate) fn publish_bytes_nosync(dest: &Path, bytes: &[u8]) -> Result<()> {
+    publish_with_nosync(dest, |file| {
+        file.write_all(bytes)?;
+        Ok(())
+    })
+}
+
+/// Publish `dest` via temp-file + rename, WITHOUT an fsync, with contents
+/// written by `f` into the temp file. Lets a caller stream a large payload
+/// (a downloaded chromosome) to disk without holding it in memory.
+///
+/// On error the temp file is removed and `dest` is untouched. The parent
+/// directory is created if missing.
+pub(crate) fn publish_with_nosync<T>(
+    dest: &Path,
+    f: impl FnOnce(&mut File) -> Result<T>,
+) -> Result<T> {
     let dir = parent_dir(dest);
+    fs::create_dir_all(&dir)
+        .with_context(|| format!("creating directory {:?} for publish", dir))?;
     let (mut file, tmp_path) = create_temp_in(&dir)?;
-    if let Err(e) = file.write_all(bytes) {
-        drop(file);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e).with_context(|| format!("writing temp file {:?}", tmp_path));
-    }
+    let out = match f(&mut file) {
+        Ok(v) => v,
+        Err(e) => {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e).with_context(|| format!("writing temp file {:?}", tmp_path));
+        }
+    };
     drop(file);
-    fs::rename(&tmp_path, dest).with_context(|| {
-        format!("publishing {:?} (temp file {:?})", dest, tmp_path)
-    })?;
-    Ok(())
+    if let Err(e) = fs::rename(&tmp_path, dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e)
+            .with_context(|| format!("publishing {:?} (temp file {:?})", dest, tmp_path));
+    }
+    Ok(out)
 }
 
 /// The directory a temp file must be created in for the rename to be atomic.
