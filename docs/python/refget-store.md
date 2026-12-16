@@ -112,6 +112,11 @@ print(f"First 1000 bases: {substring[:50]}...")
 # For many reads on one sequence, download and cache it once
 remote_store.load_sequence(digest)
 
+# Or download many at once, in parallel, without loading them into memory.
+# On the command line: gtars refget cache
+report = remote_store.cache_sequences([digest])
+print(report.cached, report.already_cached, report.failed)
+
 # Iterate over the sequences the store knows about (metadata only)
 for seq_meta in remote_store:
     print(f"{seq_meta.name}: {seq_meta.length} bp")

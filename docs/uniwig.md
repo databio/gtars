@@ -78,3 +78,11 @@ Output types include `.wig`, `.npy`, `.bedGraph`, and `.bw`
 
 For Input Types: `.bam`
 Output types include `.bw` and `.bed`
+
+### Output coordinates
+
+`.bedGraph` and `.bw` rows count from 0 and leave out the end position, as BED files do.
+Core tracks count every base of an interval: `chr1 10 15` covers bases 10 to 14.
+
+Before gtars 0.12.1 (`gtars-uniwig` 0.10.1), these rows were shifted two bases to the
+left and core tracks missed the last base of each interval, so remake older tracks.
