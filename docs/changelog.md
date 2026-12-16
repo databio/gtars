@@ -6,11 +6,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1] -- 2026-12-16
+
+Component versions: `gtars-refget` 0.12.1, `gtars` Python package 0.12.1, `gtars-wasm` 0.10.1, `gtars-cli` 0.11.1, `gtars-uniwig` 0.10.1, `gtars-vrs` 0.7.4.
+
+This release fixes wrong VRS IDs and wrong uniwig coordinates. Fixing the IDs changed some `gtars-vrs` and Python function signatures, marked "Breaking" below.
+
 ### RefgetStore (`gtars-refget`)
 - Add `cache_sequences(digests, jobs)` to download sequences from a remote store into the local cache in parallel without loading them into memory; works with standalone and packed remotes
 - Publish cached files fetched from a remote by rename, so another process never reads a partial file
 - HGVS lookups and `.reftx` reads fetch only the bases and record they need, not the whole chromosome or file
 - Remote reads reuse one HTTP connection pool instead of opening a new connection per request
+- Read FHR 2.0 metadata, whose `schemaVersion` is a string, and keep nested FHR fields gtars does not know (#275)
+- Comparing two collections now reports `same_order` as undefined when an element is repeated a different number of times in each, even if the lengths are equal
 
 ### VRS (`gtars-vrs`)
 - Breaking: fix the VRS IDs of deletions, repeat insertions, and reference alleles, which did not match vrs-python or gnomAD. Their state is now a `ReferenceLengthExpression`, as VRS 2.x requires (#282). Recompute any stored IDs for these alleles; IDs of substitutions and other insertions are unchanged.
