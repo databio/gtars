@@ -12,7 +12,9 @@ use gtars_vrs::rgvcf_input::encode_vcf_with_store;
 ///
 /// `store_path` is a local RefgetStore directory. `collection` is the digest
 /// of the sequence collection to anchor to; the store's first collection is
-/// used when it is omitted. Returns the encoder's counts as a dict.
+/// used when it is omitted. Returns a dict: the encoder's counts, the names of
+/// the chromosomes that are not in the collection (`unresolved`), and the
+/// digest of the site set (`identity_digest`, None when any is unresolved).
 #[pyfunction]
 #[pyo3(signature = (vcf, store_path, out, collection=None))]
 pub fn encode_vcf<'py>(
@@ -30,6 +32,8 @@ pub fn encode_vcf<'py>(
     for (name, value) in stats.fields() {
         dict.set_item(name, value)?;
     }
+    dict.set_item("unresolved", stats.unresolved)?;
+    dict.set_item("identity_digest", stats.identity_digest)?;
     Ok(dict)
 }
 

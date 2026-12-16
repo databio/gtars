@@ -10,7 +10,7 @@ pub fn create_rgvcf_cli() -> Command {
         .subcommand_required(true)
         .subcommand(
             Command::new(RGVCF_ENCODE)
-                .about("Encode a position-sorted VCF (plain, gzip or BGZF) to rgvcf. Prints the encoder's counts as JSON.")
+                .about("Encode a position-sorted VCF (plain, gzip or BGZF) to rgvcf. Prints the encoder's counts and the digest of the site set as JSON.")
                 .arg(Arg::new("vcf").required(true).help("Path to the input VCF"))
                 .arg(
                     Arg::new("store")
@@ -33,7 +33,7 @@ pub fn create_rgvcf_cli() -> Command {
         )
         .subcommand(
             Command::new(RGVCF_INFO)
-                .about("Print an rgvcf file's collection digest, chromosome table and record counts as JSON.")
+                .about("Print an rgvcf file's digests, chromosome table and record counts as JSON.")
                 .arg(Arg::new("file").required(true).help("Path to the rgvcf file")),
         )
 }

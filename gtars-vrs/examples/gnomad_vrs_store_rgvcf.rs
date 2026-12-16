@@ -76,12 +76,11 @@ fn main() -> Result<()> {
     // Read rgvcf header (cheap) to learn which chromosomes to make resident.
     // The reference is decoded on the fly via `RefView`, so loading the
     // (possibly 2-bit-encoded) sequence bytes is sufficient — no eager decode.
-    let zero_digest = "\0".repeat(32);
     let t1 = Instant::now();
     {
         let reader = RgvcfReader::open(rgvcf_path)?;
         for c in reader.chromosomes() {
-            if c.seq_digest == zero_digest {
+            if !c.is_resolved() {
                 eprintln!("[rust_rgvcf] WARN chrom {} zero digest; skip", c.name);
                 continue;
             }
@@ -97,7 +96,7 @@ fn main() -> Result<()> {
     let mut name_to_digest: HashMap<String, String> = HashMap::new();
     let reader2 = RgvcfReader::open(rgvcf_path)?;
     for c in reader2.chromosomes() {
-        if c.seq_digest == zero_digest {
+        if !c.is_resolved() {
             continue;
         }
         name_to_digest.insert(c.name.clone(), c.seq_digest.clone());

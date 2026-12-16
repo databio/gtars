@@ -26,11 +26,13 @@ fn run_encode(matches: &ArgMatches) -> Result<()> {
         .with_context(|| format!("open RefgetStore {store_path}"))?;
     let stats = encode_vcf_with_store(&mut store, collection, Path::new(vcf), Path::new(out))?;
 
-    let fields: Map<String, Value> = stats
+    let mut fields: Map<String, Value> = stats
         .fields()
         .into_iter()
         .map(|(name, value)| (name.to_string(), json!(value)))
         .collect();
+    fields.insert("unresolved".to_string(), json!(stats.unresolved));
+    fields.insert("identity_digest".to_string(), json!(stats.identity_digest));
     println!("{}", serde_json::to_string_pretty(&fields)?);
     Ok(())
 }
@@ -42,25 +44,22 @@ fn run_info(matches: &ArgMatches) -> Result<()> {
         .chromosomes()
         .iter()
         .map(|c| {
-            // An all-zero digest marks a chromosome the encoder could not
-            // find in the collection.
-            let resolved = c.seq_digest.bytes().any(|b| b != 0);
             json!({
                 "name": c.name,
-                "seq_digest": if resolved { Value::from(c.seq_digest.as_str()) } else { Value::Null },
+                "seq_digest": c.is_resolved().then_some(c.seq_digest.as_str()),
                 "records": c.variant_count,
-                "stream_byte_offset": c.stream_byte_offset,
-                "stream_byte_len": c.stream_byte_len,
+                "byte_offset": c.byte_offset,
+                "byte_len": c.byte_len,
             })
         })
         .collect();
-    let n_records: u64 = reader.chromosomes().iter().map(|c| c.variant_count as u64).sum();
+    let n_records: u64 = reader.chromosomes().iter().map(|c| c.variant_count).sum();
     let info = json!({
         "collection_digest": reader.collection_digest(),
+        "identity_digest": reader.identity_digest(),
         "n_chroms": reader.chromosomes().len(),
         "n_records": n_records,
-        "n_sidecar_entries": reader.sidecar_entry_offsets().len(),
-        "bytes_total": reader.mmap_slice().len(),
+        "bytes_total": reader.byte_len(),
         "chromosomes": chroms,
     });
     println!("{}", serde_json::to_string_pretty(&info)?);

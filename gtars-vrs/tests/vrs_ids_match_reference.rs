@@ -4,7 +4,7 @@
 //! records, never from gtars. See `tests/fixtures/vrs_python/generate.py`.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gtars_refget::digest::sha512t24u;
 use gtars_refget::store::{FastaImportOptions, RefgetStore};
@@ -169,19 +169,14 @@ fn check_every_vcf_path(version: VrsVersion, id_column: usize) {
     let expected = rows("small.tsv");
 
     let dir = tempfile::tempdir().unwrap();
-    let vcf_text = |rows: &[&Vec<String>]| {
-        let mut text = String::from(
-            "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
-        );
-        for r in rows {
-            text.push_str(&format!(
-                "{}\t{}\t.\t{}\t{}\t.\t.\t.\n",
-                r[0], r[1], r[2], r[3]
-            ));
-        }
-        text
-    };
-    let text = vcf_text(&expected.iter().collect::<Vec<_>>());
+    let mut text =
+        String::from("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n");
+    for r in &expected {
+        text.push_str(&format!(
+            "{}\t{}\t.\t{}\t{}\t.\t.\t.\n",
+            r[0], r[1], r[2], r[3]
+        ));
+    }
     let vcf = dir.path().join("small.vcf");
     let bgz = dir.path().join("small.vcf.bgz");
     std::fs::write(&vcf, &text).unwrap();
@@ -225,13 +220,8 @@ fn check_every_vcf_path(version: VrsVersion, id_column: usize) {
     compute_vrs_ids_streaming(&mut store, &collection, vcf, version, |r| out.push(r)).unwrap();
     check("streaming", out);
 
-    // rgvcf rewrites the alleles at one position to share a REF. That changes
-    // which allele an ALT equal to REF describes, so leave those out.
-    let variants: Vec<&Vec<String>> = expected.iter().filter(|r| r[2] != r[3]).collect();
-    let variants_vcf = dir.path().join("variants.vcf");
     let rgvcf = dir.path().join("variants.rgvcf");
-    std::fs::write(&variants_vcf, vcf_text(&variants)).unwrap();
-    encode_vcf_with_store(&mut store, Some(&collection), &variants_vcf, &rgvcf).unwrap();
+    encode_vcf_with_store(&mut store, Some(&collection), Path::new(vcf), &rgvcf).unwrap();
 
     let store = store.into_readonly();
     let mut out = Vec::new();
@@ -249,17 +239,16 @@ fn check_every_vcf_path(version: VrsVersion, id_column: usize) {
     .unwrap();
     check("parallel_bgzf", out);
 
-    // rgvcf does not keep the VCF's order or spelling, so compare the IDs found
-    // at each position.
+    // rgvcf rows do not come out in the VCF's order.
     let mut got = Vec::new();
     let rgvcf = rgvcf.to_str().unwrap();
     compute_vrs_ids_from_rgvcf_with_sink(&store, &names, rgvcf, 4, version, |r| {
-        got.push([r.chrom, r.pos.to_string(), r.vrs_id]);
+        got.push([r.chrom, r.pos.to_string(), r.ref_allele, r.alt_allele, r.vrs_id]);
     })
     .unwrap();
-    let mut want: Vec<[String; 3]> = variants
+    let mut want: Vec<[String; 5]> = expected
         .iter()
-        .map(|e| [e[0].clone(), e[1].clone(), e[id_column].clone()])
+        .map(|e| [0, 1, 2, 3, id_column].map(|i| e[i].clone()))
         .collect();
     got.sort();
     want.sort();

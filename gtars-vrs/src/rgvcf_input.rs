@@ -6,10 +6,10 @@
 //! `ReadonlyRefgetStore`'s collection, and feeds every record through
 //! the same `normalize()` + `DigestWriter` hot path.
 //!
-//! Parallelism: per-chromosome streams are split into `num_workers`
-//! chunks via a pre-scan (`RgvcfReader::scan_breakpoints`); each chunk
-//! is processed by one thread. Scales well for single-chromosome files
-//! (chrY, chr22) and trivially for multi-chrom files (ClinVar).
+//! Parallelism: each chromosome is cut into chunks of consecutive pages of
+//! its index, and each chunk is processed by one thread. Scales well for
+//! single-chromosome files (chrY, chr22) and trivially for multi-chrom files
+//! (ClinVar).
 //!
 //! The callback signature mirrors `compute_vrs_ids_parallel_bgzf_with_sink`
 //! so that `gnomad_vrs_store` and equivalent contestants can swap input
@@ -18,8 +18,7 @@
 //! **Ordering**: unlike the bgzf path, this function does not preserve
 //! VCF line order across workers — per-chrom chunks are processed in
 //! parallel and callback invocations interleave. Within a single chunk,
-//! order is preserved (records are in SPEC-mandated strictly-increasing
-//! position order).
+//! order is preserved (records are in position order).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -27,7 +26,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{anyhow, bail, Context, Result};
 use gtars_refget::store::{ReadonlyRefgetStore, RefgetStore};
-use gtars_rgvcf::{EncodeStats, Record as RgvcfRecord, RgvcfReader};
+use gtars_rgvcf::{EncodeOptions, EncodeStats, Record as RgvcfRecord, RgvcfReader};
 
 use crate::digest::DigestWriter;
 use crate::models::VrsVersion;
@@ -79,9 +78,8 @@ where
     // seq_digest is present in `name_to_digest`'s values.
     let known_digests: std::collections::HashSet<&str> =
         name_to_digest.values().map(|s| s.as_str()).collect();
-    let zero_digest = "\0".repeat(32);
     for c in reader.chromosomes() {
-        if c.seq_digest == zero_digest {
+        if !c.is_resolved() {
             continue;
         }
         if !known_digests.contains(c.seq_digest.as_str()) {
@@ -105,7 +103,7 @@ where
     }
     let mut works: Vec<ChromWork> = Vec::new();
     for (idx, c) in reader.chromosomes().iter().enumerate() {
-        if c.seq_digest == zero_digest {
+        if !c.is_resolved() {
             continue;
         }
         let view = ref_view_for(store, c.seq_digest.as_str()).with_context(|| {
@@ -124,50 +122,13 @@ where
 
     let effective_workers = num_workers.max(1);
 
-    // Proportionally split chunks per chromosome by stream length.
-    let total_bytes: usize = works
-        .iter()
-        .map(|w| reader.chromosomes()[w.chrom_idx].stream_byte_len as usize)
-        .sum();
-
-    #[derive(Clone, Copy)]
-    struct Chunk {
-        work_idx: usize,
-        start_off: usize,
-        end_off: usize,
-        start_pos: u64,
-    }
-    let mut chunks: Vec<Chunk> = Vec::new();
+    // About 65,000 records a chunk: small enough to share the work evenly.
+    const CHUNK_PAGES: usize = 64;
+    let mut chunks: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
     for (wi, w) in works.iter().enumerate() {
-        let stream_len = reader.chromosomes()[w.chrom_idx].stream_byte_len as usize;
-        let share = if total_bytes == 0 {
-            1
-        } else {
-            ((stream_len as f64) / (total_bytes as f64) * (effective_workers as f64)).ceil()
-                as usize
-        };
-        let k = share.max(1).min(effective_workers);
-        if k <= 1 || effective_workers <= 1 {
-            chunks.push(Chunk {
-                work_idx: wi,
-                start_off: 0,
-                end_off: stream_len,
-                start_pos: 0,
-            });
-        } else {
-            let bps = reader.scan_breakpoints(w.chrom_idx, k)?;
-            for i in 0..bps.len() {
-                let (start_off, start_pos) = bps[i];
-                let end_off = if i + 1 < bps.len() { bps[i + 1].0 } else { stream_len };
-                if end_off > start_off {
-                    chunks.push(Chunk {
-                        work_idx: wi,
-                        start_off,
-                        end_off,
-                        start_pos,
-                    });
-                }
-            }
+        let n_pages = reader.index(w.chrom_idx)?.pages().len();
+        for start in (0..n_pages).step_by(CHUNK_PAGES) {
+            chunks.push((wi, start..n_pages.min(start + CHUNK_PAGES)));
         }
     }
 
@@ -202,20 +163,12 @@ where
                     if i >= chunks_ref.len() {
                         break;
                     }
-                    let ch = chunks_ref[i];
-                    let w = &works_ref[ch.work_idx];
-                    let entry = &reader_ref.chromosomes()[w.chrom_idx];
-                    let iter = reader_ref.iter_chrom_slice(
-                        w.chrom_idx,
-                        entry,
-                        ch.start_off,
-                        ch.end_off,
-                        ch.start_pos,
-                    );
-                    for res in iter {
-                        let rec = res?;
+                    let (work_idx, pages) = chunks_ref[i].clone();
+                    let w = &works_ref[work_idx];
+                    let window = reader_ref.read_pages(w.chrom_idx, pages)?;
+                    for rec in window.records() {
                         match rec {
-                            RgvcfRecord::Snv { pos, alt, .. } => {
+                            RgvcfRecord::Snv { pos, alt } => {
                                 let start0 = pos - 1;
                                 let idx = start0 as usize;
                                 if idx >= w.view.len() {
@@ -247,42 +200,35 @@ where
                                     if tx_w.send(full).is_err() { return Ok(()); }
                                 }
                             }
-                            RgvcfRecord::Complex { pos, ref_, alts, .. } => {
-                                let start0 = pos - 1;
-                                for alt in alts.iter() {
-                                    if alt.is_empty()
-                                        || alt[0] == b'<'
-                                        || *alt == b"*"
-                                        || *alt == b"."
-                                    {
-                                        continue;
-                                    }
-                                    let norm = match normalize_ref(&w.view, start0, ref_, alt) {
-                                        Ok(n) => n,
-                                        Err(_) => continue,
-                                    };
-                                    let Ok(vrs_id) =
-                                        dw.normalized_allele_identifier(&w.seq_accession, &norm)
-                                    else {
-                                        continue;
-                                    };
-                                    let row = VrsRow {
-                                        chrom: w.name.to_string(),
-                                        pos,
-                                        ref_allele: std::str::from_utf8(ref_)
-                                            .unwrap_or("N")
-                                            .to_string(),
-                                        alt_allele: std::str::from_utf8(alt)
-                                            .unwrap_or("N")
-                                            .to_string(),
-                                        vrs_id,
-                                    };
-                                    n_ref.fetch_add(1, Ordering::Relaxed);
-                                    batch.push(row);
-                                    if batch.len() >= BATCH {
-                                        let full = std::mem::replace(&mut batch, Vec::with_capacity(BATCH));
-                                        if tx_w.send(full).is_err() { return Ok(()); }
-                                    }
+                            RgvcfRecord::Complex { pos, ref_, alt } => {
+                                if matches!(alt, [b'<', ..] | b"*" | b".") {
+                                    continue;
+                                }
+                                let norm = match normalize_ref(&w.view, pos - 1, ref_, alt) {
+                                    Ok(n) => n,
+                                    Err(_) => continue,
+                                };
+                                let Ok(vrs_id) =
+                                    dw.normalized_allele_identifier(&w.seq_accession, &norm)
+                                else {
+                                    continue;
+                                };
+                                let row = VrsRow {
+                                    chrom: w.name.to_string(),
+                                    pos,
+                                    ref_allele: std::str::from_utf8(ref_)
+                                        .unwrap_or("N")
+                                        .to_string(),
+                                    alt_allele: std::str::from_utf8(alt)
+                                        .unwrap_or("N")
+                                        .to_string(),
+                                    vrs_id,
+                                };
+                                n_ref.fetch_add(1, Ordering::Relaxed);
+                                batch.push(row);
+                                if batch.len() >= BATCH {
+                                    let full = std::mem::replace(&mut batch, Vec::with_capacity(BATCH));
+                                    if tx_w.send(full).is_err() { return Ok(()); }
                                 }
                             }
                         }
@@ -330,5 +276,6 @@ pub fn encode_vcf_with_store(
         }
     };
     let name_to_digest = build_name_to_digest(store, &collection_digest)?;
-    gtars_rgvcf::encode_vcf(vcf_path, &collection_digest, &name_to_digest, out_path)
+    let options = EncodeOptions::default();
+    gtars_rgvcf::encode_vcf(vcf_path, &collection_digest, &name_to_digest, out_path, &options)
 }

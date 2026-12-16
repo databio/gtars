@@ -17,10 +17,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Breaking: support VRS 1.0 to 1.3 and 2.1 as well as 2.0, which stays the default. Every function that computes IDs takes a `VrsVersion`, and so does `DigestWriter::new`. VRS 1.0 and 1.1 give the same IDs, as do 1.2 and 1.3; 2.0 and 2.1 differ only for some insertions into repeats.
 - Breaking: `NormalizedAllele` has a new `repeat_unit` field, and normalizing a reference allele keeps its input location. Use the new `DigestWriter::normalized_allele_identifier` to get the ID of a normalized allele.
 
+### rgvcf (`gtars-rgvcf`, new)
+- Add a reader and a VCF encoder for rgvcf, a compact binary format for the positions and alleles of a VCF, tied to a refget sequence collection. `gtars-rgvcf/SPEC.md` describes format version 2.
+- Format version 2 (breaking): records are in compressed pages with an index, so a region can be read without reading its whole chromosome, and damage is an error. Every allele pair is kept as the VCF wrote it, and a digest names the set of sites. Version 1 files are refused; encode their VCF again.
+- `RgvcfReader` reads from any `ByteSource`, such as a remote file, and not only from a memory map. Use `read_window`, `read_pages`, `for_each_record`, `for_each_pos` and `index` in place of `iter_chrom`, `iter_chrom_slice`, `scan_breakpoints`, `mmap_slice` and `sidecar_entry_offsets`.
+- `encode_vcf` takes `EncodeOptions` with the zstd level and the number of threads. It matches `MT` with `chrM` when both are the same sequence (UCSC's hg19 `chrM` is not), and `EncodeStats` names the chromosomes that are not in the collection.
+- Add the features `mmap` and `encode`, both on by default
+
 ### Python bindings (`gtars` PyPI package)
 - Add `RefgetStore.cache_sequences` and `ReadonlyRefgetStore.cache_sequences`, returning a `CacheReport`
 - Include the LICENSE file and BSD-2-Clause license metadata in the sdist and wheels
 - Breaking: `vrs_id` and `vrs_digest` require a `repeat_subunit_length` argument; pass the value `normalize_allele` now returns
+- Add `gtars.rgvcf.encode_vcf`
 - Add `vrs_version` (`"1.0"` to `"1.3"`, `"2.0"`, the default, or `"2.1"`) to `compute_vrs_ids`, `compute_vrs_ids_parallel`, and `hgvs_to_vrs_id`. `normalize_allele` takes it too, for 2.x only
 
 ### WASM (`gtars-wasm`)
@@ -28,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### CLI (`gtars-cli`)
 - Add `gtars refget cache` to prefetch a remote store's sequences into a local cache directory
+- Add `gtars rgvcf encode` and `gtars rgvcf info`
 
 ## [0.12.0] -- 2026-11-20
 

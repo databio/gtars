@@ -6,11 +6,27 @@ description = "Reader and encoder for the rgvcf binary variant format (refget-an
 license = "MIT"
 repository = "https://github.com/databio/gtars"
 
+[features]
+default = ["mmap", "encode"]
+# `RgvcfReader::open(path)` and `ByteSource` for `memmap2::Mmap`. Without it the
+# reader works on any other `ByteSource`.
+mmap = ["dep:memmap2"]
+# The VCF encoder.
+encode = ["dep:base64-url", "dep:flate2", "dep:sha2"]
+
 [dependencies]
 anyhow = { workspace = true }
-flate2 = { workspace = true }
-memmap2 = "0.9"
+base64-url = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+memmap2 = { version = "0.9", optional = true }
+sha2 = { version = "0.10.7", optional = true }
 smallvec = "1.13"
+zstd = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 tempfile = "3.8.1"
+
+# Encode time, file size and scan time by zstd level and threads.
+[[example]]
+name = "encode_bench"
+required-features = ["mmap", "encode"]
