@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Transcripts (`gtars-refget`)
+- A gene symbol now resolves to the exact MANE Select transcript. Before, every version of a transcript counted as MANE Select, and so did MANE Plus Clinical transcripts, so a name such as `KRAS:c.35G>A` could use another transcript and give a wrong position or VRS ID. Rebuild `.reftx` files made with `load_mane_summary`. HGVS names that give a transcript accession were not affected
+- A gene whose exact MANE Select version is not in the transcript file is now reported as having no MANE Select transcript, instead of using another version
+
 ## [0.12.1] -- 2026-12-16
 
 Component versions: `gtars-refget` 0.12.1, `gtars` Python package 0.12.1, `gtars-wasm` 0.10.1, `gtars-cli` 0.11.1, `gtars-uniwig` 0.10.1, `gtars-vrs` 0.7.4.
