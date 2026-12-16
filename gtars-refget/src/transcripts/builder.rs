@@ -89,8 +89,8 @@ pub struct TxStoreBuilder {
     /// Staged transcripts. Public for direct insertion in tests/benches.
     pub transcripts: Vec<Transcript>,
     chrom_to_digest: HashMap<String, [u8; 24]>,
-    /// Map from transcript accession (versioned or base) to MANE flags byte.
-    mane_flags: HashMap<String, u8>,
+    /// Map from versioned transcript accession to MANE status.
+    mane_flags: HashMap<String, ManeStatus>,
 }
 
 impl TxStoreBuilder {
@@ -110,6 +110,8 @@ impl TxStoreBuilder {
     ///
     /// Indexes both RefSeq (`RefSeq_nuc`) and Ensembl (`Ensembl_nuc`) accessions
     /// so cdot-imported transcripts from either source pick up the flags.
+    /// Only the exact version MANE lists is flagged: another version can have
+    /// different coordinates. Call this before ingesting transcripts.
     ///
     /// Returns the number of accession→flags entries inserted.
     pub fn load_mane_summary<P: AsRef<Path>>(&mut self, path: P) -> Result<usize> {
@@ -156,9 +158,9 @@ impl TxStoreBuilder {
                 continue;
             }
 
-            let flags = match fields[status_idx].trim() {
-                "MANE Select" => 0x01,
-                "MANE Plus Clinical" => 0x03,
+            let status = match fields[status_idx].trim() {
+                "MANE Select" => ManeStatus { mane_select: true, mane_clinical: false },
+                "MANE Plus Clinical" => ManeStatus { mane_select: false, mane_clinical: true },
                 _ => continue,
             };
 
@@ -167,12 +169,7 @@ impl TxStoreBuilder {
                 if acc.is_empty() {
                     continue;
                 }
-                self.mane_flags.insert(acc.to_string(), flags);
-                // Also key by base accession (without version) so cdot records
-                // with a different version pick up MANE flags.
-                if let Some((base, _)) = acc.split_once('.') {
-                    self.mane_flags.insert(base.to_string(), flags);
-                }
+                self.mane_flags.insert(acc.to_string(), status);
                 count += 1;
             }
         }
@@ -267,15 +264,7 @@ impl TxStoreBuilder {
             }
             exons.sort_by_key(|e| e.start);
 
-            let mane_flag_byte = self
-                .mane_flags
-                .get(&tx.id)
-                .copied()
-                .or_else(|| {
-                    let base = tx.id.split('.').next().unwrap_or(&tx.id);
-                    self.mane_flags.get(base).copied()
-                })
-                .unwrap_or(0);
+            let mane = self.mane_flags.get(&tx.id).copied().unwrap_or_default();
 
             self.transcripts.push(Transcript {
                 accession: tx.id,
@@ -285,7 +274,7 @@ impl TxStoreBuilder {
                 cds_start: b.cds_start,
                 cds_end: b.cds_end,
                 exons,
-                mane: ManeStatus::from_flags_byte(mane_flag_byte),
+                mane,
             });
             count += 1;
         }
