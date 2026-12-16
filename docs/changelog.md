@@ -14,14 +14,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### VRS (`gtars-vrs`)
 - Breaking: fix the VRS IDs of deletions, repeat insertions, and reference alleles, which did not match vrs-python or gnomAD. Their state is now a `ReferenceLengthExpression`, as VRS 2.x requires (#282). Recompute any stored IDs for these alleles; IDs of substitutions and other insertions are unchanged.
-- Breaking: support VRS 2.1 as well as 2.0. Every function that computes IDs takes a `VrsVersion`, and so does `DigestWriter::new`. The versions differ only for some insertions into repeats.
+- Breaking: support VRS 1.0 to 1.3 and 2.1 as well as 2.0, which stays the default. Every function that computes IDs takes a `VrsVersion`, and so does `DigestWriter::new`. VRS 1.0 and 1.1 give the same IDs, as do 1.2 and 1.3; 2.0 and 2.1 differ only for some insertions into repeats.
 - Breaking: `NormalizedAllele` has a new `repeat_unit` field, and normalizing a reference allele keeps its input location. Use the new `DigestWriter::normalized_allele_identifier` to get the ID of a normalized allele.
 
 ### Python bindings (`gtars` PyPI package)
 - Add `RefgetStore.cache_sequences` and `ReadonlyRefgetStore.cache_sequences`, returning a `CacheReport`
 - Include the LICENSE file and BSD-2-Clause license metadata in the sdist and wheels
 - Breaking: `vrs_id` and `vrs_digest` require a `repeat_subunit_length` argument; pass the value `normalize_allele` now returns
-- Add `vrs_version` (`"2.0"`, the default, or `"2.1"`) to `compute_vrs_ids`, `compute_vrs_ids_parallel`, `hgvs_to_vrs_id`, and `normalize_allele`
+- Add `vrs_version` (`"1.0"` to `"1.3"`, `"2.0"`, the default, or `"2.1"`) to `compute_vrs_ids`, `compute_vrs_ids_parallel`, and `hgvs_to_vrs_id`. `normalize_allele` takes it too, for 2.x only
 
 ### WASM (`gtars-wasm`)
 - Add an optional last argument, `vrs_version`, to the functions that compute VRS IDs

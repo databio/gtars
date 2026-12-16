@@ -44,8 +44,8 @@ use crate::refget::RefgetStore;
 /// * `vcf_text` - The VCF contents as text (already decompressed; the caller
 ///   inflates `.vcf.gz` in JS).
 /// * `on_result` - A JS callback `(chrom, pos, ref, alt, vrs_id)`.
-/// * `vrs_version` - VRS version the identifiers follow: `"2.0"` (the default
-///   when omitted) or `"2.1"`.
+/// * `vrs_version` - VRS version the identifiers follow: `"1.0"` to `"1.3"`,
+///   `"2.0"` (the default when omitted) or `"2.1"`.
 ///
 /// # Errors
 /// Returns a `JsValue` error string if reference normalization fails for a

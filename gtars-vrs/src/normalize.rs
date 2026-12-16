@@ -314,8 +314,12 @@ pub struct NormalizedAllele {
 
 impl NormalizedAllele {
     /// The `repeatSubunitLength` of the allele's `ReferenceLengthExpression` in
-    /// the given VRS version, or `None` if its state is a literal sequence.
+    /// the given VRS version, or `None` if its state is a literal sequence, as
+    /// it always is in VRS 1.x.
     pub fn repeat_subunit_length(&self, version: VrsVersion) -> Option<u64> {
+        if matches!(version, VrsVersion::V1_0 | VrsVersion::V1_3) {
+            return None;
+        }
         let unit = self.repeat_unit?;
         let region = self.end - self.start;
         let inserted = (self.allele.len() as u64).saturating_sub(region);

@@ -9,6 +9,8 @@
 //! The generic path (`allele_identifier`) uses serde_json for correctness
 //! reference and tests.
 
+use std::io::Write;
+
 use sha2::{Digest, Sha512};
 
 use crate::models::{Allele, AlleleState, SequenceLocation, VrsVersion};
@@ -42,9 +44,10 @@ impl DigestWriter {
 
     /// Compute `ga4gh:VA.<digest>` for a normalized allele.
     ///
-    /// Hashes a `ReferenceLengthExpression` if the allele is derived from the
-    /// reference and a `LiteralSequenceExpression` otherwise, as VRS requires.
-    /// Fails only if a literal allele is not valid UTF-8.
+    /// In VRS 2.x, hashes a `ReferenceLengthExpression` if the allele is derived
+    /// from the reference and a `LiteralSequenceExpression` otherwise. VRS 1.x
+    /// always hashes the literal sequence. Fails only if a literal allele is not
+    /// valid UTF-8.
     pub fn normalized_allele_identifier(
         &mut self,
         refget_accession: &str,
@@ -72,10 +75,11 @@ impl DigestWriter {
         Ok(self.finish_allele())
     }
 
-    /// Compute `ga4gh:VA.<digest>` for a VRS Allele with a LiteralSequenceExpression state.
+    /// Compute `ga4gh:VA.<digest>` for a VRS Allele with a LiteralSequenceExpression state
+    /// (named `SequenceState` in VRS 1.0).
     ///
-    /// Normalized deletions, repeat insertions, and reference alleles do not have
-    /// this state: use [`normalized_allele_identifier`](Self::normalized_allele_identifier)
+    /// In VRS 2.x, normalized deletions, repeat insertions, and reference alleles
+    /// do not have this state: use [`normalized_allele_identifier`](Self::normalized_allele_identifier)
     /// for the output of `normalize`.
     ///
     /// This is the hot-path version that writes canonical JSON directly into a
@@ -101,16 +105,49 @@ impl DigestWriter {
         self.begin_allele(refget_accession, start, end);
         self.buf.extend_from_slice(b"\"sequence\":\"");
         self.buf.extend_from_slice(sequence.as_bytes());
-        self.buf
-            .extend_from_slice(b"\",\"type\":\"LiteralSequenceExpression\"},\"type\":\"Allele\"}");
+        self.buf.extend_from_slice(match self.version {
+            VrsVersion::V1_0 => b"\",\"type\":\"SequenceState\"},\"type\":\"Allele\"}",
+            _ => b"\",\"type\":\"LiteralSequenceExpression\"},\"type\":\"Allele\"}".as_slice(),
+        });
         self.finish_allele()
     }
 
     /// Hash the location, then start the Allele JSON in the buffer up to and
     /// including the `{` that opens its state.
     fn begin_allele(&mut self, refget_accession: &str, start: u64, end: u64) {
-        // Canonical JSON (keys sorted): {"end":N,"sequenceReference":{"refgetAccession":"...","type":"SequenceReference"},"start":N,"type":"SequenceLocation"}
+        self.write_location(refget_accession, start, end);
+        let sl_digest = sha512t24u_inline(&self.buf);
+
         self.buf.clear();
+        self.buf.extend_from_slice(b"{\"location\":\"");
+        self.buf.extend_from_slice(sl_digest.as_bytes());
+        self.buf.extend_from_slice(b"\",\"state\":{");
+    }
+
+    /// Fill the buffer with the canonical JSON of a SequenceLocation. VRS 1.x
+    /// names the sequence by its digest alone, without the `SQ.` prefix.
+    fn write_location(&mut self, refget_accession: &str, start: u64, end: u64) {
+        let digest = refget_accession.strip_prefix("SQ.").unwrap_or(refget_accession);
+        self.buf.clear();
+        match self.version {
+            VrsVersion::V1_0 => write!(
+                self.buf,
+                r#"{{"interval":{{"end":{end},"start":{start},"type":"SimpleInterval"}},"sequence_id":"{digest}","type":"SequenceLocation"}}"#
+            )
+            .expect("writing to a Vec cannot fail"),
+            VrsVersion::V1_3 => write!(
+                self.buf,
+                r#"{{"interval":{{"end":{{"type":"Number","value":{end}}},"start":{{"type":"Number","value":{start}}},"type":"SequenceInterval"}},"sequence_id":"{digest}","type":"SequenceLocation"}}"#
+            )
+            .expect("writing to a Vec cannot fail"),
+            VrsVersion::V2_0 | VrsVersion::V2_1 => {
+                self.write_location_v2(refget_accession, start, end)
+            }
+        }
+    }
+
+    fn write_location_v2(&mut self, refget_accession: &str, start: u64, end: u64) {
+        // Canonical JSON (keys sorted): {"end":N,"sequenceReference":{"refgetAccession":"...","type":"SequenceReference"},"start":N,"type":"SequenceLocation"}
         self.buf.extend_from_slice(b"{\"end\":");
         self.buf
             .extend_from_slice(itoa::Buffer::new().format(end).as_bytes());
@@ -120,13 +157,6 @@ impl DigestWriter {
         self.buf
             .extend_from_slice(itoa::Buffer::new().format(start).as_bytes());
         self.buf.extend_from_slice(b",\"type\":\"SequenceLocation\"}");
-
-        let sl_digest = sha512t24u_inline(&self.buf);
-
-        self.buf.clear();
-        self.buf.extend_from_slice(b"{\"location\":\"");
-        self.buf.extend_from_slice(sl_digest.as_bytes());
-        self.buf.extend_from_slice(b"\",\"state\":{");
     }
 
     /// Hash the finished Allele JSON in the buffer into its identifier.
@@ -193,7 +223,7 @@ pub fn allele_digest(allele: &Allele) -> String {
     sha512t24u(canonicalize_json(&json_val).as_bytes())
 }
 
-/// Compute the full GA4GH VRS identifier for an Allele.
+/// Compute the full GA4GH VRS 2.x identifier for an Allele.
 pub fn allele_identifier(allele: &Allele) -> String {
     format!("ga4gh:VA.{}", allele_digest(allele))
 }

@@ -490,8 +490,8 @@ pub fn parse_hgvs(py: Python<'_>, s: &str) -> PyResult<HgvsVariantPy> {
 ///     provider (gtars.reftx.ReftxProvider): Transcript provider.
 ///     refget (gtars.refget.RefgetStore): Mutable RefgetStore.
 ///     collection_digest (str): Sequence collection digest (level-0).
-///     vrs_version (str): VRS version the identifier follows, "2.0" (default)
-///         or "2.1".
+///     vrs_version (str): VRS version the identifier follows: "1.0" to "1.3",
+///         "2.0" (default) or "2.1".
 ///
 /// Returns:
 ///     str: VRS allele identifier (`ga4gh:VA.<digest>`).

@@ -1767,8 +1767,8 @@ class RefgetStore:
             output_path: Destination TSV. A header row
                 ``chrom pos ref alt vrs_id`` is written first.
             threads: Worker threads. Defaults to available cores.
-            vrs_version: VRS version the identifiers follow, "2.0" or "2.1".
-                They differ only for some insertions into repeats.
+            vrs_version: VRS version the identifiers follow: "1.0" to "1.3",
+                "2.0" or "2.1".
 
         Returns:
             Number of VRS results written.

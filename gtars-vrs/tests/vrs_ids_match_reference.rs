@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use gtars_refget::digest::sha512t24u;
 use gtars_refget::store::{FastaImportOptions, RefgetStore};
 use gtars_vrs::VrsVersion;
 use gtars_vrs::digest::DigestWriter;
@@ -16,6 +17,112 @@ use gtars_vrs::vcf::{
 };
 
 mod common;
+
+/// One test per named example in `examples.tsv` and VRS version. VRS 1.1 IDs are
+/// the same as 1.0 IDs, and 1.2 the same as 1.3.
+macro_rules! examples {
+    ($($name:ident)*) => {
+        mod example {
+            use gtars_vrs::VrsVersion::{self, *};
+            use rstest::rstest;
+
+            $(
+                #[rstest]
+                fn $name(#[values(V1_0, V1_3, V2_0, V2_1)] version: VrsVersion) {
+                    super::check_example(stringify!($name), version);
+                }
+            )*
+        }
+
+        #[test]
+        fn every_example_is_tested() {
+            let names: Vec<String> = rows("examples.tsv").into_iter().map(|r| r[0].clone()).collect();
+            assert_eq!(names, [$(stringify!($name)),*]);
+        }
+    };
+}
+
+examples! {
+    substitution_one_base
+    substitution_three_bases
+    substitution_with_shared_ends
+    replacement_of_another_length
+    reference_allele
+    deletion_of_unique_base
+    deletion_in_homopolymer
+    deletion_of_one_repeat_unit
+    deletion_of_whole_repeat
+    insertion_of_unique_bases
+    insertion_that_shifts_but_is_no_repeat
+    insertion_of_one_repeat_unit
+    insertion_of_two_bases_in_homopolymer
+    insertion_longer_than_the_repeat
+    duplication
+}
+
+fn check_example(name: &str, version: VrsVersion) {
+    let row = rows("examples.tsv")
+        .into_iter()
+        .find(|r| r[0] == name)
+        .unwrap();
+    let (seq, pos) = (&row[1], row[2].parse::<u64>().unwrap());
+    let norm = normalize(
+        seq.as_bytes(),
+        pos - 1,
+        row[3].as_bytes(),
+        row[4].as_bytes(),
+    )
+    .unwrap();
+    let got = (
+        norm.start.to_string(),
+        norm.end.to_string(),
+        String::from_utf8(norm.allele.to_vec()).unwrap(),
+    );
+    assert_eq!(got, (row[5].clone(), row[6].clone(), row[7].clone()));
+
+    let accession = format!("SQ.{}", sha512t24u(seq.as_bytes()));
+    let id = DigestWriter::new(version)
+        .normalized_allele_identifier(&accession, &norm)
+        .unwrap();
+    let column = match version {
+        VrsVersion::V2_0 => 8,
+        VrsVersion::V2_1 => 9,
+        VrsVersion::V1_3 => 10,
+        VrsVersion::V1_0 => 11,
+    };
+    assert_eq!(id, row[column]);
+}
+
+/// rs7412, the example GA4GH publishes with the VRS specification itself.
+#[test]
+fn official_ga4gh_example() {
+    for (version, id) in [
+        (
+            VrsVersion::V1_0,
+            "ga4gh:VA.EgHPXXhULTwoP4-ACfs-YCXaeUQJBjH_",
+        ),
+        (
+            VrsVersion::V1_3,
+            "ga4gh:VA.CxiA_hvYbkD8Vqwjhx5AYuyul4mtlkpD",
+        ),
+        (
+            VrsVersion::V2_0,
+            "ga4gh:VA.0AePZIWZUNsUlQTamyLrjm2HWUw2opLt",
+        ),
+        (
+            VrsVersion::V2_1,
+            "ga4gh:VA.0AePZIWZUNsUlQTamyLrjm2HWUw2opLt",
+        ),
+    ] {
+        let got = DigestWriter::new(version).allele_identifier_literal(
+            "SQ.IIB53T8CNeJJdUqzn9V_JnRtQadwWCbl",
+            44908821,
+            44908822,
+            "T",
+        );
+        assert_eq!(got, id, "{version:?}");
+    }
+}
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -43,6 +150,16 @@ fn every_vcf_path_matches_vrs_python_2_0() {
 #[test]
 fn every_vcf_path_matches_vrs_python_2_1() {
     check_every_vcf_path(VrsVersion::V2_1, 5);
+}
+
+#[test]
+fn every_vcf_path_matches_vrs_python_1_3() {
+    check_every_vcf_path(VrsVersion::V1_3, 6);
+}
+
+#[test]
+fn every_vcf_path_matches_vrs_python_1_0() {
+    check_every_vcf_path(VrsVersion::V1_0, 7);
 }
 
 /// Run `small.tsv` through each VCF entry point and compare the IDs with those
@@ -112,8 +229,10 @@ fn check_every_vcf_path(version: VrsVersion, id_column: usize) {
     check("parallel", out);
 
     let mut out = Vec::new();
-    compute_vrs_ids_parallel_bgzf_encoded_with_sink(&store, &names, bgz, 4, version, |r| out.push(r))
-        .unwrap();
+    compute_vrs_ids_parallel_bgzf_encoded_with_sink(&store, &names, bgz, 4, version, |r| {
+        out.push(r)
+    })
+    .unwrap();
     check("parallel_bgzf", out);
 }
 

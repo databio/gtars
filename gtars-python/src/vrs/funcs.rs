@@ -4,7 +4,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use gtars_vrs::digest::{allele_digest, allele_identifier, sequence_location_digest};
-use gtars_vrs::models::{Allele, AlleleState, SequenceLocation, SequenceReference};
+use gtars_vrs::models::{Allele, AlleleState, SequenceLocation, SequenceReference, VrsVersion};
 use gtars_vrs::normalize::normalize;
 
 /// Build an Allele from the values `normalize_allele` returns.
@@ -57,7 +57,7 @@ pub fn vrs_digest(
     )))
 }
 
-/// Compute the full VRS identifier for a single allele ("ga4gh:VA.<digest>").
+/// Compute the full VRS 2.x identifier for a single allele ("ga4gh:VA.<digest>").
 ///
 /// Pass what `normalize_allele` returns:
 ///
@@ -92,7 +92,9 @@ pub fn vrs_id(
 /// as a ReferenceLengthExpression, None if as a LiteralSequenceExpression.
 ///
 /// `vrs_version` is "2.0" (the default) or "2.1". They differ only in the
-/// `repeat_subunit_length` of some insertions into repeats.
+/// `repeat_subunit_length` of some insertions into repeats. VRS 1.x is refused,
+/// because `vrs_id` computes VRS 2.x identifiers: for 1.x, use
+/// `RefgetStore.compute_vrs_ids` or `hgvs_to_vrs_id`.
 #[pyfunction]
 #[pyo3(signature = (sequence, start, ref_allele, alt_allele, vrs_version = "2.0"))]
 pub fn normalize_allele<'py>(
@@ -104,6 +106,12 @@ pub fn normalize_allele<'py>(
     vrs_version: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
     let version = super::parse_vrs_version(vrs_version)?;
+    if matches!(version, VrsVersion::V1_0 | VrsVersion::V1_3) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "normalize_allele and vrs_id support VRS 2.x only; for VRS 1.x IDs use \
+             RefgetStore.compute_vrs_ids or hgvs_to_vrs_id",
+        ));
+    }
     let result = normalize(
         sequence.as_bytes(),
         start,

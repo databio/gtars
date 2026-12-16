@@ -1,9 +1,12 @@
 """Write the VRS ID fixtures used by tests/vrs_ids_match_reference.rs.
 
-  small.fa, small.tsv   VRS 2.0 and 2.1 IDs computed by vrs-python for indels in
-                        short repeats
+  examples.tsv          one named example of each kind of variant, with its VRS
+                        2.0, 2.1 and 1.3 IDs computed by vrs-python
+  small.fa, small.tsv   VRS 2.0, 2.1 and 1.3 IDs computed by vrs-python for indels
+                        in short repeats
   gnomad.tsv            IDs published in gnomAD v4.1.1 (VRS 2.0)
 
+Then run generate_1_0.py, which adds the VRS 1.0 IDs to examples.tsv and small.tsv.
 No gtars code is used, so the IDs are an independent check.
 
 No release of vrs-python computes VRS 2.1 IDs yet, so this uses the branch of
@@ -48,15 +51,55 @@ class OneSequence(_DataProxy):
         return {"length": len(self.seq), "aliases": []}
 
 
-def vrs_python_ids(seq, start, ref, alt):
-    """The allele's (VRS 2.0, VRS 2.1) IDs."""
+def vrs_python(seq, start, ref, alt):
+    """The normalized allele."""
     allele = models.Allele(
         location=models.SequenceLocation(
             sequenceReference=models.SequenceReference(refgetAccession=accession(seq)),
             start=start, end=start + len(ref)),
         state=models.LiteralSequenceExpression(sequence=alt))
-    allele = normalize(allele, data_proxy=OneSequence(seq))
-    return ga4gh_identify(allele, as_version=PrevVrsVersion.V2_0), ga4gh_identify(allele)
+    return normalize(allele, data_proxy=OneSequence(seq), rle_seq_limit=None)
+
+
+def vrs_python_ids(seq, start, ref, alt):
+    """The allele's VRS 2.0, 2.1 and 1.3 IDs."""
+    allele = vrs_python(seq, start, ref, alt)
+    return (
+        ga4gh_identify(allele, as_version=PrevVrsVersion.V2_0),
+        ga4gh_identify(allele),
+        ga4gh_identify(allele, as_version=PrevVrsVersion.V1_3),
+    )
+
+
+EXAMPLES = [  # name, sequence, 1-based position, REF, ALT
+    ("substitution_one_base", "GATTACAGC", 4, "T", "C"),
+    ("substitution_three_bases", "GATTACAGC", 4, "TAC", "GGT"),
+    ("substitution_with_shared_ends", "GATTACAGC", 3, "TTAC", "TCAC"),
+    ("replacement_of_another_length", "GATTACAGC", 4, "TAC", "GG"),
+    ("reference_allele", "GATTACAGC", 4, "TAC", "TAC"),
+    ("deletion_of_unique_base", "GATTACAGC", 5, "AC", "A"),
+    ("deletion_in_homopolymer", "GTGAAAAGTG", 3, "GA", "G"),
+    ("deletion_of_one_repeat_unit", "GTGACACACGTG", 3, "GAC", "G"),
+    ("deletion_of_whole_repeat", "GTGACACACGTG", 3, "GACACAC", "G"),
+    ("insertion_of_unique_bases", "GATTACAGC", 4, "T", "TGG"),
+    ("insertion_that_shifts_but_is_no_repeat", "GTGACCGTG", 3, "G", "GAT"),
+    ("insertion_of_one_repeat_unit", "GTGACACACGTG", 3, "G", "GAC"),
+    ("insertion_of_two_bases_in_homopolymer", "GTGAAAAGTG", 3, "G", "GAA"),
+    ("insertion_longer_than_the_repeat", "GTGACGTG", 3, "G", "GACACAC"),
+    ("duplication", "GATTACAGC", 3, "T", "TTAC"),
+]
+
+
+def examples():
+    with open(HERE / "examples.tsv", "w") as out:
+        out.write("name\tsequence\tpos\tref\talt\tnormalized_start\tnormalized_end\tnormalized_alt"
+                  "\tvrs_2_0_id\tvrs_2_1_id\tvrs_1_3_id\n")
+        for name, seq, pos, ref, alt in EXAMPLES:
+            allele = vrs_python(seq, pos - 1, ref, alt)
+            # vrs-python leaves the sequence out when it is empty
+            normalized = (allele.location.start, allele.location.end, allele.state.sequence.root if allele.state.sequence else "")
+            fields = (name, seq, pos, ref, alt, *normalized, *vrs_python_ids(seq, pos - 1, ref, alt))
+            out.write("\t".join(map(str, fields)) + "\n")
 
 
 def small():
@@ -82,7 +125,7 @@ def small():
     (HERE / "small.fa").write_text("".join(f">{n}\n{s}\n" for n, s in contigs))
     seqs = dict(contigs)
     with open(HERE / "small.tsv", "w") as out:
-        out.write("chrom\tpos\tref\talt\tvrs_2_0_id\tvrs_2_1_id\n")
+        out.write("chrom\tpos\tref\talt\tvrs_2_0_id\tvrs_2_1_id\tvrs_1_3_id\n")
         for name, start, ref, alt in rows:
             ids = vrs_python_ids(seqs[name], start, ref, alt)
             out.write("\t".join((name, str(start + 1), ref, alt, *ids)) + "\n")
@@ -124,6 +167,7 @@ def gnomad(per_kind=12):
     print(dict(seen))
 
 
+examples()
 small()
 with tempfile.TemporaryDirectory() as tmp:
     os.chdir(tmp)  # pysam leaves the remote index in the working directory

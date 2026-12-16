@@ -101,8 +101,8 @@ pub(crate) fn parse_vrs_version(version: Option<String>) -> Result<VrsVersion, J
 /// * `sequence_bases` - The reference bases for `sequence_name`. To produce a
 ///   canonical VRS id these must be the full bases of the referenced sequence,
 ///   so the computed refget digest matches the true reference.
-/// * `vrs_version` - VRS version the identifier follows: `"2.0"` (the default
-///   when omitted) or `"2.1"`.
+/// * `vrs_version` - VRS version the identifier follows: `"1.0"` to `"1.3"`,
+///   `"2.0"` (the default when omitted) or `"2.1"`.
 ///
 /// # Returns
 /// The canonical `ga4gh:VA.<digest>` identifier, or a `JsValue` error string.
@@ -155,8 +155,8 @@ pub fn hgvs_to_vrs_id(
 ///   `"chr7"`).
 /// * `sequence_bases` - The reference bases for that chromosome.
 /// * `transcripts` - A loaded [`TranscriptStore`](crate::transcripts::TranscriptStore).
-/// * `vrs_version` - VRS version the identifier follows: `"2.0"` (the default
-///   when omitted) or `"2.1"`.
+/// * `vrs_version` - VRS version the identifier follows: `"1.0"` to `"1.3"`,
+///   `"2.0"` (the default when omitted) or `"2.1"`.
 #[wasm_bindgen]
 pub fn hgvs_to_vrs_id_with_transcripts(
     hgvs: &str,

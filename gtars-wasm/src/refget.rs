@@ -633,7 +633,8 @@ impl RefgetStore {
     /// (`add_sequence` / `add_encoded_sequence`). Uses a `NoTranscriptProvider`,
     /// so only `g.` resolves; for `c.`/`n.` use
     /// [`hgvs_to_vrs_id_with_transcripts`](RefgetStore::hgvs_to_vrs_id_with_transcripts).
-    /// `vrs_version` is `"2.0"` (the default when omitted) or `"2.1"`.
+    /// `vrs_version` is `"1.0"` to `"1.3"`, `"2.0"` (the default when omitted)
+    /// or `"2.1"`.
     #[wasm_bindgen]
     pub fn hgvs_to_vrs_id(
         &self,

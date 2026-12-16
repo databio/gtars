@@ -3664,8 +3664,9 @@ impl PyRefgetStore {
     /// Args:
     ///     collection_digest (str): Digest of the sequence collection (genome assembly).
     ///     vcf_path (str): Path to a plain-text VCF file.
-    ///     vrs_version (str): VRS version the identifiers follow, "2.0"
-    ///         (default) or "2.1". They differ only for some insertions into
+    ///     vrs_version (str): VRS version the identifiers follow: "1.0" to
+    ///         "1.3", "2.0" (default) or "2.1". 1.x identifiers all differ
+    ///         from 2.x ones; 2.0 and 2.1 differ only for some insertions into
     ///         repeats.
     ///
     /// Returns:
@@ -3792,8 +3793,8 @@ impl PyRefgetStore {
     ///     output_path (str): Destination TSV. A header row
     ///         ``chrom pos ref alt vrs_id`` is written first.
     ///     threads (int, optional): Worker threads. Defaults to available cores.
-    ///     vrs_version (str): VRS version the identifiers follow, "2.0"
-    ///         (default) or "2.1".
+    ///     vrs_version (str): VRS version the identifiers follow: "1.0" to
+    ///         "1.3", "2.0" (default) or "2.1".
     ///
     /// Returns:
     ///     int: Number of VRS results written.
