@@ -82,6 +82,7 @@ def hgvs_to_vrs_id(
     provider: ReftxProvider,
     refget: RefgetStore,
     collection_digest: str,
+    vrs_version: str = "2.0",
 ) -> str: ...
 
 

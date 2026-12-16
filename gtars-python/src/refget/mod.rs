@@ -3664,18 +3664,25 @@ impl PyRefgetStore {
     /// Args:
     ///     collection_digest (str): Digest of the sequence collection (genome assembly).
     ///     vcf_path (str): Path to a plain-text VCF file.
+    ///     vrs_version (str): VRS version the identifiers follow: "1.0" to
+    ///         "1.3", "2.0" (default) or "2.1". 1.x identifiers all differ
+    ///         from 2.x ones; 2.0 and 2.1 differ only for some insertions into
+    ///         repeats.
     ///
     /// Returns:
     ///     list[dict]: Each dict has keys: chrom, pos, ref, alt, vrs_id.
+    #[pyo3(signature = (collection_digest, vcf_path, vrs_version = "2.0"))]
     fn compute_vrs_ids<'py>(
         &self,
         py: Python<'py>,
         collection_digest: &str,
         vcf_path: &str,
+        vrs_version: &str,
     ) -> PyResult<Vec<Bound<'py, pyo3::types::PyDict>>> {
+        let version = crate::vrs::parse_vrs_version(vrs_version)?;
         let results = self
             .with_store(py, |s| {
-                gtars_vrs::vcf::compute_vrs_ids_from_vcf(s, collection_digest, vcf_path)
+                gtars_vrs::vcf::compute_vrs_ids_from_vcf(s, collection_digest, vcf_path, version)
             })
             .map_err(|e| {
             pyo3::exceptions::PyRuntimeError::new_err(format!("VRS computation failed: {}", e))
@@ -3786,10 +3793,12 @@ impl PyRefgetStore {
     ///     output_path (str): Destination TSV. A header row
     ///         ``chrom pos ref alt vrs_id`` is written first.
     ///     threads (int, optional): Worker threads. Defaults to available cores.
+    ///     vrs_version (str): VRS version the identifiers follow: "1.0" to
+    ///         "1.3", "2.0" (default) or "2.1".
     ///
     /// Returns:
     ///     int: Number of VRS results written.
-    #[pyo3(signature = (collection_digest, vcf_path, output_path, threads = None))]
+    #[pyo3(signature = (collection_digest, vcf_path, output_path, threads = None, vrs_version = "2.0"))]
     fn compute_vrs_ids_parallel(
         &self,
         py: Python<'_>,
@@ -3797,7 +3806,9 @@ impl PyRefgetStore {
         vcf_path: &str,
         output_path: &str,
         threads: Option<usize>,
+        vrs_version: &str,
     ) -> PyResult<usize> {
+        let version = crate::vrs::parse_vrs_version(vrs_version)?;
         let threads = threads.unwrap_or_else(|| {
             std::thread::available_parallelism()
                 .map(|n| n.get())
@@ -3810,6 +3821,7 @@ impl PyRefgetStore {
                 collection_digest,
                 vcf_path,
                 threads,
+                version,
                 file,
             )
         })

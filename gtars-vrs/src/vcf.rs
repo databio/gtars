@@ -14,6 +14,7 @@ use flate2::read::MultiGzDecoder;
 use gtars_refget::store::{ReadonlyRefgetStore, RefgetStore};
 
 use crate::digest::DigestWriter;
+use crate::models::VrsVersion;
 use crate::normalize::{RefView, normalize_ref};
 // WASM-safe VCF primitives live in `vcf_core` so they compile for the wasm
 // build too; this filesystem-only module reuses them.
@@ -110,11 +111,12 @@ pub fn compute_vrs_ids_streaming(
     store: &mut RefgetStore,
     collection_digest: &str,
     vcf_path: &str,
+    version: VrsVersion,
     mut on_result: impl FnMut(VrsResult),
 ) -> Result<usize> {
     let name_to_digest = build_name_to_digest(store, collection_digest)?;
     let mut chrom_accessions: HashMap<String, String> = HashMap::new();
-    let mut digest_writer = DigestWriter::new();
+    let mut digest_writer = DigestWriter::new(version);
     let mut line_buf = String::new();
     let mut count = 0;
 
@@ -148,15 +150,9 @@ pub fn compute_vrs_ids_streaming(
         for alt in rec.real_alts() {
             let norm = normalize_ref(&view, pos, ref_allele.as_bytes(), alt.as_bytes())
                 .context(format!("Failed to normalize variant at {}:{}", chrom, pos + 1))?;
-            let norm_seq = std::str::from_utf8(&norm.allele)
+            let vrs_id = digest_writer
+                .normalized_allele_identifier(&seq_accession, &norm)
                 .context(format!("Normalized allele is not valid UTF-8 at {}:{}", chrom, pos + 1))?;
-
-            let vrs_id = digest_writer.allele_identifier_literal(
-                &seq_accession,
-                norm.start,
-                norm.end,
-                norm_seq,
-            );
 
             on_result(VrsResult {
                 chrom: chrom.to_string(),
@@ -184,10 +180,11 @@ pub fn compute_vrs_ids_streaming_readonly(
     store: &ReadonlyRefgetStore,
     name_to_digest: &HashMap<String, String>,
     vcf_path: &str,
+    version: VrsVersion,
     on_result: impl FnMut(VrsResult),
 ) -> Result<usize> {
     let reader = open_vcf(vcf_path)?;
-    compute_vrs_ids_streaming_readonly_from_reader(store, name_to_digest, reader, on_result)
+    compute_vrs_ids_streaming_readonly_from_reader(store, name_to_digest, reader, version, on_result)
 }
 
 // ── Parallel, encoded-on-the-fly API ────────────────────────────────────
@@ -258,6 +255,7 @@ pub fn compute_vrs_ids_parallel_encoded(
     name_to_digest: &HashMap<String, String>,
     vcf_path: &str,
     threads: usize,
+    version: VrsVersion,
     mut on_result_ordered: impl FnMut(VrsResult),
 ) -> Result<usize> {
     let n_workers = threads.max(1);
@@ -312,7 +310,7 @@ pub fn compute_vrs_ids_parallel_encoded(
             work_txs.push(work_tx);
             let out_tx = out_tx.clone();
             let handle = scope.spawn(move || {
-                let mut writer = DigestWriter::new();
+                let mut writer = DigestWriter::new(version);
                 for item in work_rx.iter() {
                     let entry = &seqs[item.seq_index];
                     let mut results = Vec::with_capacity(item.alts.len());
@@ -336,8 +334,10 @@ pub fn compute_vrs_ids_parallel_encoded(
                                 continue;
                             }
                         };
-                        let norm_seq = match std::str::from_utf8(&norm.allele) {
-                            Ok(s) => s,
+                        let vrs_id = match writer
+                            .normalized_allele_identifier(&entry.accession, &norm)
+                        {
+                            Ok(id) => id,
                             Err(e) => {
                                 let mut s = worker_err_ref.lock().unwrap();
                                 if s.is_none() {
@@ -350,12 +350,6 @@ pub fn compute_vrs_ids_parallel_encoded(
                                 continue;
                             }
                         };
-                        let vrs_id = writer.allele_identifier_literal(
-                            &entry.accession,
-                            norm.start,
-                            norm.end,
-                            norm_seq,
-                        );
                         results.push(VrsResult {
                             chrom: item.chrom.clone(),
                             pos: item.pos,
@@ -644,8 +638,8 @@ fn process_vcf_line_bytes<B>(
                 continue;
             }
         };
-        let norm_seq = match std::str::from_utf8(&norm.allele) {
-            Ok(s) => s,
+        let vrs_id = match digest_writer.normalized_allele_identifier(&entry.accession, &norm) {
+            Ok(id) => id,
             Err(e) => {
                 record_first_err(
                     &mut out.err,
@@ -659,8 +653,6 @@ fn process_vcf_line_bytes<B>(
                 continue;
             }
         };
-        let vrs_id =
-            digest_writer.allele_identifier_literal(&entry.accession, norm.start, norm.end, norm_seq);
         add(
             &mut out.items,
             VrsResult {
@@ -810,6 +802,7 @@ pub fn compute_vrs_ids_parallel_bgzf_encoded_with_sink<F: FnMut(VrsResult)>(
     name_to_digest: &HashMap<String, String>,
     vcf_path: &str,
     num_workers: usize,
+    version: VrsVersion,
     mut on_result: F,
 ) -> Result<usize> {
     bgzf_encoded_pipeline(
@@ -817,6 +810,7 @@ pub fn compute_vrs_ids_parallel_bgzf_encoded_with_sink<F: FnMut(VrsResult)>(
         name_to_digest,
         vcf_path,
         num_workers,
+        version,
         |b: &mut Vec<VrsResult>, r| b.push(r),
         |b| b.into_iter().for_each(&mut on_result),
     )
@@ -831,6 +825,7 @@ fn bgzf_encoded_pipeline<B, A, S>(
     name_to_digest: &HashMap<String, String>,
     vcf_path: &str,
     num_workers: usize,
+    version: VrsVersion,
     add: A,
     mut on_block: S,
 ) -> Result<usize>
@@ -880,7 +875,7 @@ where
             let block_rx = block_rx.clone();
             let result_tx = result_tx.clone();
             let handle = s.spawn(move || {
-                let mut digest_writer = DigestWriter::new();
+                let mut digest_writer = DigestWriter::new(version);
                 while let Ok((batch_id, raw_block)) = block_rx.recv() {
                     let br = process_bgzf_block(
                         batch_id,
@@ -909,7 +904,7 @@ where
         let mut first_err: Option<anyhow::Error> = None;
         let mut count: usize = 0;
         let mut prev_tail: Vec<u8> = Vec::new();
-        let mut stitch_writer = DigestWriter::new();
+        let mut stitch_writer = DigestWriter::new(version);
         let mut pending: HashMap<usize, BgzfBlockResult<B>> = HashMap::new();
         let mut next_batch_id: usize = 0;
 
@@ -1078,6 +1073,7 @@ pub fn compute_vrs_ids_parallel_to_tsv(
     collection_digest: &str,
     vcf_path: &str,
     threads: usize,
+    version: VrsVersion,
     out: impl Write,
 ) -> Result<usize> {
     let name_to_digest = build_name_to_digest(store, collection_digest)?;
@@ -1102,12 +1098,13 @@ pub fn compute_vrs_ids_parallel_to_tsv(
             &name_to_digest,
             vcf_path,
             threads,
+            version,
             |b: &mut Vec<u8>, r| push_tsv_row(b, &r),
             |b| write(&b),
         )?
     } else {
         let mut row = Vec::new();
-        compute_vrs_ids_parallel_encoded(store, &name_to_digest, vcf_path, threads, |r| {
+        compute_vrs_ids_parallel_encoded(store, &name_to_digest, vcf_path, threads, version, |r| {
             row.clear();
             push_tsv_row(&mut row, &r);
             write(&row);
@@ -1127,9 +1124,10 @@ pub fn compute_vrs_ids_from_vcf(
     store: &mut RefgetStore,
     collection_digest: &str,
     vcf_path: &str,
+    version: VrsVersion,
 ) -> Result<Vec<VrsResult>> {
     let mut results = Vec::new();
-    compute_vrs_ids_streaming(store, collection_digest, vcf_path, |r| results.push(r))?;
+    compute_vrs_ids_streaming(store, collection_digest, vcf_path, version, |r| results.push(r))?;
     Ok(results)
 }
 
@@ -1138,9 +1136,10 @@ pub fn compute_vrs_ids_from_vcf_readonly(
     store: &ReadonlyRefgetStore,
     name_to_digest: &HashMap<String, String>,
     vcf_path: &str,
+    version: VrsVersion,
 ) -> Result<Vec<VrsResult>> {
     let mut results = Vec::new();
-    compute_vrs_ids_streaming_readonly(store, name_to_digest, vcf_path, |r| results.push(r))?;
+    compute_vrs_ids_streaming_readonly(store, name_to_digest, vcf_path, version, |r| results.push(r))?;
     Ok(results)
 }
 

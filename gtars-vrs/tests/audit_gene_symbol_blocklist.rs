@@ -29,6 +29,7 @@
 use std::collections::HashMap;
 
 use gtars_refget::store::{FastaImportOptions, RefgetStore};
+use gtars_vrs::VrsVersion;
 use gtars_vrs::hgvs::bridge::hgvs_str_to_vrs_id;
 use gtars_vrs::models::SequenceLocation;
 use gtars_vrs::provider::{ProviderError, TranscriptProvider};
@@ -173,7 +174,7 @@ fn build_store_and_provider() -> (RefgetStore, MockProvider, String, tempfile::T
 fn control_braf_gene_symbol_resolves_via_mane() {
     let (mut store, provider, coll, _temp) = build_store_and_provider();
     // c.2A>... : c.2 -> ib 5, chrF[5] = 'C'. Use C>T (correct ref).
-    let res = hgvs_str_to_vrs_id("BRAF:c.2C>T", &provider, &mut store, &coll);
+    let res = hgvs_str_to_vrs_id("BRAF:c.2C>T", &provider, &mut store, &coll, VrsVersion::V2_0);
     assert!(
         res.is_ok(),
         "control: BRAF (non-colliding symbol) should resolve via MANE, got {res:?}"
@@ -198,11 +199,11 @@ fn control_braf_gene_symbol_resolves_via_mane() {
 fn kit_gene_symbol_must_resolve_via_mane() {
     let (mut store, provider, coll, _temp) = build_store_and_provider();
 
-    let braf = hgvs_str_to_vrs_id("BRAF:c.2C>T", &provider, &mut store, &coll)
+    let braf = hgvs_str_to_vrs_id("BRAF:c.2C>T", &provider, &mut store, &coll, VrsVersion::V2_0)
         .expect("control BRAF must resolve")
         .value;
 
-    let kit = hgvs_str_to_vrs_id("KIT:c.2C>T", &provider, &mut store, &coll);
+    let kit = hgvs_str_to_vrs_id("KIT:c.2C>T", &provider, &mut store, &coll, VrsVersion::V2_0);
     eprintln!("KIT:c.2C>T result = {kit:?}");
 
     assert!(
@@ -225,8 +226,8 @@ fn kit_gene_symbol_must_resolve_via_mane() {
 fn mtor_and_gli1_gene_symbols_must_resolve_via_mane() {
     let (mut store, provider, coll, _temp) = build_store_and_provider();
 
-    let mtor = hgvs_str_to_vrs_id("MTOR:c.2C>T", &provider, &mut store, &coll);
-    let gli1 = hgvs_str_to_vrs_id("GLI1:c.2C>T", &provider, &mut store, &coll);
+    let mtor = hgvs_str_to_vrs_id("MTOR:c.2C>T", &provider, &mut store, &coll, VrsVersion::V2_0);
+    let gli1 = hgvs_str_to_vrs_id("GLI1:c.2C>T", &provider, &mut store, &coll, VrsVersion::V2_0);
     eprintln!("MTOR result = {mtor:?}");
     eprintln!("GLI1 result = {gli1:?}");
 

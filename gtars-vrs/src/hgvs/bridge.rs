@@ -11,12 +11,13 @@
 //!
 //! ```ignore
 //! // BRAF V600E -> VRS ID
-//! use gtars_vrs::hgvs_str_to_vrs_id;
+//! use gtars_vrs::{VrsVersion, hgvs_str_to_vrs_id};
 //! let bridged = hgvs_str_to_vrs_id(
 //!     "NM_004333.6:c.1799T>A",
 //!     &provider,
 //!     &mut refget,
 //!     "ga4gh:SQ.collection_digest",
+//!     VrsVersion::V2_0,
 //! )?;
 //! assert!(bridged.value.starts_with("ga4gh:VA."));
 //! ```
@@ -44,7 +45,7 @@ use thiserror::Error;
 use crate::digest::DigestWriter;
 use crate::hgvs::ast::{Datum, Edit, HgvsVariant, LocationRange, Position, ReferenceType};
 use crate::hgvs::parser::parse;
-use crate::models::{Allele, AlleleState, SequenceLocation, SequenceReference};
+use crate::models::{Allele, AlleleState, SequenceLocation, SequenceReference, VrsVersion};
 use crate::normalize::{NormalizeError, RefSeq, StoreRefSeq, normalize_ref};
 use crate::provider::{ProviderError, TranscriptProvider};
 
@@ -192,6 +193,7 @@ pub fn hgvs_str_to_vrs_id(
     provider: &dyn TranscriptProvider,
     refget: &mut RefgetStore,
     collection_digest: &str,
+    version: VrsVersion,
 ) -> Result<Bridged<String>, BridgeError> {
     let variant = parse(s)?;
     let name_to_digest =
@@ -205,7 +207,7 @@ pub fn hgvs_str_to_vrs_id(
     let seq = store_ref_seq(refget, &raw_digest, &chrom_name)?;
     let mut warnings = Vec::new();
     let parts = checked(&seq, build_allele_parts(&variant, provider, &chrom_name, &raw_digest, &seq, &mut warnings))?;
-    let value = checked(&seq, finalize_vrs_id(&parts, &seq))?;
+    let value = checked(&seq, finalize_vrs_id(&parts, &seq, version))?;
     Ok(Bridged { value, warnings })
 }
 
@@ -234,6 +236,7 @@ pub fn hgvs_str_to_vrs_id_readonly(
     provider: &dyn TranscriptProvider,
     refget: &ReadonlyRefgetStore,
     name_to_digest: &HashMap<String, String>,
+    version: VrsVersion,
 ) -> Result<Bridged<String>, BridgeError> {
     let variant = parse(s)?;
     let chrom_name = resolve_chrom_for_variant(&variant, provider, name_to_digest)?;
@@ -243,7 +246,7 @@ pub fn hgvs_str_to_vrs_id_readonly(
     let seq = store_ref_seq(refget, raw_digest, &chrom_name)?;
     let mut warnings = Vec::new();
     let parts = checked(&seq, build_allele_parts(&variant, provider, &chrom_name, raw_digest, &seq, &mut warnings))?;
-    let value = checked(&seq, finalize_vrs_id(&parts, &seq))?;
+    let value = checked(&seq, finalize_vrs_id(&parts, &seq, version))?;
     Ok(Bridged { value, warnings })
 }
 
@@ -299,11 +302,12 @@ pub fn hgvs_str_to_transcript_vrs_id_readonly(
     s: &str,
     genome: &ReadonlyRefgetStore,
     tx_store: &ReadonlyTxStore,
+    version: VrsVersion,
 ) -> Result<Bridged<String>, BridgeError> {
     let variant = parse(s)?;
     let mut warnings = Vec::new();
     let parts = build_transcript_allele_parts(&variant, genome, tx_store, &mut warnings)?;
-    let value = finalize_transcript_vrs_id(&parts)?;
+    let value = finalize_transcript_vrs_id(&parts, version)?;
     Ok(Bridged { value, warnings })
 }
 
@@ -543,18 +547,21 @@ fn compute_alt_transcript(edit: &Edit<'_>, actual_ref: &[u8]) -> Result<Vec<u8>,
 /// final `ga4gh:VA.<digest>` ID. Uses the SAME normalization the genome path
 /// uses, so the two paths are consistent up to the anchor.
 #[cfg(feature = "transcripts")]
-fn finalize_transcript_vrs_id(parts: &TranscriptAlleleParts) -> Result<String, BridgeError> {
+fn finalize_transcript_vrs_id(
+    parts: &TranscriptAlleleParts,
+    version: VrsVersion,
+) -> Result<String, BridgeError> {
     let norm = normalize_ref(
         parts.mrna.as_bytes(),
         parts.tx_start_ib,
         &parts.tx_ref_bytes,
         &parts.tx_alt_bytes,
     )?;
-    let norm_seq = std::str::from_utf8(&norm.allele).map_err(|_| {
-        BridgeError::InconsistentEdit("normalized allele is not valid UTF-8".to_string())
-    })?;
-    let mut writer = DigestWriter::new();
-    Ok(writer.allele_identifier_literal(&parts.refget_accession, norm.start, norm.end, norm_seq))
+    DigestWriter::new(version)
+        .normalized_allele_identifier(&parts.refget_accession, &norm)
+        .map_err(|_| {
+            BridgeError::InconsistentEdit("normalized allele is not valid UTF-8".to_string())
+        })
 }
 
 // ── Internals ───────────────────────────────────────────────────────────
@@ -938,13 +945,17 @@ fn edit_reference<'a>(edit: &'a Edit<'_>) -> Option<&'a str> {
 
 /// Normalize the parts and digest into the final `ga4gh:VA.<digest>` ID,
 /// reusing the already-fetched chromosome `seq` slice.
-fn finalize_vrs_id<R: RefSeq + ?Sized>(parts: &AlleleParts, seq: &R) -> Result<String, BridgeError> {
+fn finalize_vrs_id<R: RefSeq + ?Sized>(
+    parts: &AlleleParts,
+    seq: &R,
+    version: VrsVersion,
+) -> Result<String, BridgeError> {
     let norm = normalize_ref(seq, parts.start_ib, &parts.ref_bytes, &parts.alt_bytes)?;
-    let norm_seq = std::str::from_utf8(&norm.allele).map_err(|_| {
-        BridgeError::InconsistentEdit("normalized allele is not valid UTF-8".to_string())
-    })?;
-    let mut writer = DigestWriter::new();
-    Ok(writer.allele_identifier_literal(&parts.refget_accession, norm.start, norm.end, norm_seq))
+    DigestWriter::new(version)
+        .normalized_allele_identifier(&parts.refget_accession, &norm)
+        .map_err(|_| {
+            BridgeError::InconsistentEdit("normalized allele is not valid UTF-8".to_string())
+        })
 }
 
 #[cfg(test)]
@@ -1009,6 +1020,7 @@ mod tests {
             &NoTranscriptProvider,
             &store,
             &name_to_digest,
+            VrsVersion::V2_0,
         )
         .unwrap()
         .value;
@@ -1140,7 +1152,7 @@ mod transcript_tests {
         let expected_acc = derived_mrna_digest(&genome, &tx_store, "NM_FWD.1");
         assert_eq!(allele.location.sequence_reference.refget_accession, expected_acc);
 
-        let id = hgvs_str_to_transcript_vrs_id_readonly("NM_FWD.1:c.6C>A", &genome, &tx_store)
+        let id = hgvs_str_to_transcript_vrs_id_readonly("NM_FWD.1:c.6C>A", &genome, &tx_store, VrsVersion::V2_0)
             .unwrap()
             .value;
         assert!(id.starts_with("ga4gh:VA."));
@@ -1158,7 +1170,7 @@ mod transcript_tests {
             .value;
         assert_eq!(allele_span(&allele), (2, 3));
         assert_eq!(allele_alt(&allele), "G");
-        let id = hgvs_str_to_transcript_vrs_id_readonly("NM_REV.1:c.3A>G", &genome, &tx_store)
+        let id = hgvs_str_to_transcript_vrs_id_readonly("NM_REV.1:c.3A>G", &genome, &tx_store, VrsVersion::V2_0)
             .unwrap()
             .value;
         assert!(id.starts_with("ga4gh:VA."));
@@ -1188,7 +1200,7 @@ mod transcript_tests {
             .value;
         assert_eq!(allele_span(&allele), (4, 6));
         assert_eq!(allele_alt(&allele), "");
-        let del_id = hgvs_str_to_transcript_vrs_id_readonly("NM_FWD.1:c.5_6del", &genome, &tx_store)
+        let del_id = hgvs_str_to_transcript_vrs_id_readonly("NM_FWD.1:c.5_6del", &genome, &tx_store, VrsVersion::V2_0)
             .unwrap()
             .value;
         assert!(del_id.starts_with("ga4gh:VA."));
@@ -1201,7 +1213,7 @@ mod transcript_tests {
         assert_eq!(allele_span(&allele_i), (5, 5));
         assert_eq!(allele_alt(&allele_i), "TT");
         let ins_id =
-            hgvs_str_to_transcript_vrs_id_readonly("NM_FWD.1:c.5_6insTT", &genome, &tx_store)
+            hgvs_str_to_transcript_vrs_id_readonly("NM_FWD.1:c.5_6insTT", &genome, &tx_store, VrsVersion::V2_0)
                 .unwrap()
                 .value;
         assert!(ins_id.starts_with("ga4gh:VA."));
@@ -1290,7 +1302,7 @@ mod transcript_tests {
         .unwrap()
         .value;
         let genome_id =
-            hgvs_str_to_vrs_id_readonly("NM_FWD.1:c.6C>A", &tx_store, &genome, &name_to_digest)
+            hgvs_str_to_vrs_id_readonly("NM_FWD.1:c.6C>A", &tx_store, &genome, &name_to_digest, VrsVersion::V2_0)
                 .unwrap()
                 .value;
 
@@ -1301,7 +1313,7 @@ mod transcript_tests {
         )
         .unwrap()
         .value;
-        let tx_id = hgvs_str_to_transcript_vrs_id_readonly("NM_FWD.1:c.6C>A", &genome, &tx_store)
+        let tx_id = hgvs_str_to_transcript_vrs_id_readonly("NM_FWD.1:c.6C>A", &genome, &tx_store, VrsVersion::V2_0)
             .unwrap()
             .value;
 

@@ -260,6 +260,7 @@ mod tests {
             CHR_F_NAME,
             CHR_F_BASES,
             &tx,
+            None,
         )
         .expect("c. variant should resolve");
         assert!(

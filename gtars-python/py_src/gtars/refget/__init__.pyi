@@ -1752,6 +1752,7 @@ class RefgetStore:
         vcf_path: str,
         output_path: str,
         threads: Optional[int] = None,
+        vrs_version: str = "2.0",
     ) -> int:
         """Compute GA4GH VRS Allele identifiers in parallel and stream them to a TSV.
 
@@ -1766,6 +1767,8 @@ class RefgetStore:
             output_path: Destination TSV. A header row
                 ``chrom pos ref alt vrs_id`` is written first.
             threads: Worker threads. Defaults to available cores.
+            vrs_version: VRS version the identifiers follow: "1.0" to "1.3",
+                "2.0" or "2.1".
 
         Returns:
             Number of VRS results written.

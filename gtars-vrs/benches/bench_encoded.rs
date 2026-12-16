@@ -106,7 +106,7 @@ fn run_pass(
             let end = (start + chunk).min(variants.len());
             let slice = &variants[start..end];
             let h = scope.spawn(move || {
-                let mut writer = DigestWriter::new();
+                let mut writer = DigestWriter::default();
                 let mut count: u64 = 0;
                 let mut checksum: u64 = 0;
                 for v in slice {
@@ -124,11 +124,10 @@ fn run_pass(
                         Ok(n) => n,
                         Err(_) => continue,
                     };
-                    let norm_seq = match std::str::from_utf8(&norm.allele) {
-                        Ok(s) => s,
+                    let vrs = match writer.normalized_allele_identifier(&e.accession, &norm) {
+                        Ok(id) => id,
                         Err(_) => continue,
                     };
-                    let vrs = writer.allele_identifier_literal(&e.accession, norm.start, norm.end, norm_seq);
                     for &b in vrs.as_bytes() {
                         checksum = checksum.wrapping_add(b as u64);
                     }
