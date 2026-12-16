@@ -213,8 +213,16 @@ pub fn write_to_bed_graph_file(
     buf.flush().unwrap();
 }
 
-/// Converts uniwig generated bedGraphs to bigWig files
-pub fn write_bw_files(location: &str, chrom_sizes: &str, num_threads: i32, zoom_level: i32) {
+/// Converts uniwig generated bedGraphs to bigWig files.
+///
+/// Returns the first conversion error. A failed conversion leaves a partial
+/// bigWig behind, so that file is removed before the error is returned.
+pub fn write_bw_files(
+    location: &str,
+    chrom_sizes: &str,
+    num_threads: i32,
+    zoom_level: i32,
+) -> Result<(), Box<dyn std::error::Error>> {
     //Collect all bedGraph files in the given location/directory
     let mut bed_graph_files = Vec::new();
 
@@ -271,7 +279,11 @@ pub fn write_bw_files(location: &str, chrom_sizes: &str, num_threads: i32, zoom_
             },
         };
 
-        let _ = bedgraphtobigwig(current_arg_struct);
+        if let Err(err) = bedgraphtobigwig(current_arg_struct) {
+            let _ = fs::remove_file(new_file_path);
+            return Err(format!("could not convert {} to bigWig: {}", file, err).into());
+        }
     }
     bar.finish();
+    Ok(())
 }
