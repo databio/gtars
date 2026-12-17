@@ -74,7 +74,7 @@ fn test_decode_workflow_raw() {
 
     // Create a raw store
     let mut store = RefgetStore::in_memory();
-    store.disable_encoding(); // Switch to Raw mode
+    store.disable_encoding().unwrap(); // Switch to Raw mode
     store
         .add_sequence_collection_from_fasta(fasta_path, FastaImportOptions::new())
         .expect("Failed to import FASTA");

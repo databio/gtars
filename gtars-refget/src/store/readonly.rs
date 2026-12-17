@@ -1407,23 +1407,23 @@ impl ReadonlyRefgetStore {
     /// alphabet metadata is wrong (written by an older gtars) and the store
     /// must be re-imported. On error the store is left unchanged.
     ///
-    /// For a disk-backed PACKED store that already holds sequences, changing the
-    /// mode is refused with an error: the packed bytes on disk are in the
-    /// current mode, and re-encoding only the resident records would desync
-    /// them from the packs. Mode is fixed at creation for a populated packed
-    /// store. (An empty packed store, before any import, may still switch,
-    /// since there are no packed bytes to desync.)
+    /// A store on disk that already holds sequences refuses a change of mode:
+    /// its files are in the current mode, and only sequences in memory are
+    /// converted here, so every file would be misread. Choose the mode when you
+    /// create the store. (A store on disk with no sequences yet may still
+    /// switch.)
     pub fn set_encoding_mode(&mut self, new_mode: StorageMode) -> Result<()> {
         if self.mode == new_mode {
             return Ok(());
         }
-        if self.persist_to_disk
-            && self.layout == Layout::Packed
-            && self.catalog.n_sequences() > 0
-        {
+        // A remote store loads its sequence index late, so one that is not
+        // loaded yet counts as holding sequences.
+        let has_files = self.local_path.is_some() || self.remote_source.is_some();
+        if has_files && (self.catalog.n_sequences() > 0 || !self.sequence_index_loaded) {
             return Err(anyhow!(
-                "refusing to change storage mode on a populated packed store \
-                 (would desync the packs); mode stays {:?}",
+                "cannot change the storage mode of a store on disk that holds sequences: \
+                 its files are in {:?} mode. Choose the mode when you create the store, \
+                 before adding sequences",
                 self.mode
             ));
         }
@@ -1448,16 +1448,19 @@ impl ReadonlyRefgetStore {
 
     /// Enable 2-bit encoding for space efficiency.
     ///
-    /// Fails, leaving the store unchanged, if a sequence cannot be encoded
-    /// with its stored alphabet (see [`set_encoding_mode`](Self::set_encoding_mode)).
+    /// Fails, leaving the store unchanged, if the store is on disk and holds
+    /// sequences, or if a sequence cannot be encoded with its stored alphabet
+    /// (see [`set_encoding_mode`](Self::set_encoding_mode)).
     pub fn enable_encoding(&mut self) -> Result<()> {
         self.set_encoding_mode(StorageMode::Encoded)
     }
 
     /// Disable encoding, use raw byte storage.
-    pub fn disable_encoding(&mut self) {
+    ///
+    /// Fails, leaving the store unchanged, if the store is on disk and holds
+    /// sequences (see [`set_encoding_mode`](Self::set_encoding_mode)).
+    pub fn disable_encoding(&mut self) -> Result<()> {
         self.set_encoding_mode(StorageMode::Raw)
-            .expect("switching to Raw never encodes, so it cannot fail");
     }
 
     /// Enable disk persistence for this store.

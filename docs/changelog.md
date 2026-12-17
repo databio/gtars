@@ -12,15 +12,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Breaking: `add_sequence_record` takes plain letters only, and refuses a record whose data is not one byte per letter. Use the new `add_encoded_sequence` to add bytes that are already packed
 - Copying records between stores of different modes now works. Adding a record from an Encoded or Zstd store to another store used to save packed or compressed bytes as letters
 - Breaking: `iter_sequences` and `iter_collections` yield a `Result`. Stored bytes that cannot be unpacked are now an error, not wrong letters or a missing sequence
+- Breaking: `set_encoding_mode`, `enable_encoding` and `disable_encoding` refuse to change the mode of any store on disk that holds sequences, and `disable_encoding` returns a `Result`. The switch used to leave the files in the old mode, so every sequence read back wrong. Choose the mode when you create the store
 
 ### VRS (`gtars-vrs`)
 - Computing VRS IDs from a Zstd store is now an error that names the cause; it used to read the compressed bytes as bases. A one-base sequence in a Raw store now gives the right ID
 
+### CLI (`gtars-cli`)
+- `gtars refget build` on an existing store stops with an error if `--raw` does not match the store's mode. It used to damage a standalone store
+- `gtars refget verify` no longer says to repair a damaged store with `gtars refget build --force`, which never rewrote damaged sequences. It says to build a new store
+
 ### Python bindings (`gtars` PyPI package)
+- `set_encoding_mode`, `enable_encoding` and `disable_encoding` raise `ValueError` for a store on disk that holds sequences
 - `SequenceRecord.sequence` is now always the letters of the sequence, never packed bytes
 - Breaking: `get_sequence` and `get_sequence_by_name` raise `OSError`, not `KeyError`, when the store has the sequence but cannot read its bytes, and `get_sequence_by_alias` raises it instead of returning `None`
 
 ### R bindings (R `gtars`)
+- `enable_encoding` and `disable_encoding` raise an error for a store on disk that holds sequences
 - `get_sequence` and `get_sequence_by_name` raise an error, instead of returning `NULL`, when the store has the sequence but cannot read its bytes
 
 ### Transcripts (`gtars-refget`)

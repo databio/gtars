@@ -1703,19 +1703,18 @@ impl PyRefgetStore {
     /// Args:
     ///     mode: The storage mode to switch to (StorageMode.Raw or StorageMode.Encoded)
     ///
-    /// Raises:
-    ///     ValueError: If mode is StorageMode.Zstd, which cannot be set from Python.
-    ///
     /// Example:
     ///     >>> from gtars.refget import RefgetStore, StorageMode
     ///     >>> store = RefgetStore.in_memory()
     ///     >>> store.set_encoding_mode(StorageMode.Raw)
     ///
     /// Raises:
-    ///     ValueError: If mode is StorageMode.Zstd, which cannot be set from
-    ///         Python, or if a sequence cannot be encoded with its stored
+    ///     ValueError: If the store is on disk and holds sequences. Choose the
+    ///         mode when you create the store, before adding sequences.
+    ///     ValueError: If a sequence cannot be encoded with its stored
     ///         alphabet. The store's alphabet metadata is wrong and the store
     ///         must be re-imported. The store is left unchanged.
+    ///     ValueError: If mode is StorageMode.Zstd, which cannot be set from Python.
     fn set_encoding_mode(&self, py: Python<'_>, mode: PyStorageMode) -> PyResult<()> {
         if matches!(mode, PyStorageMode::Zstd) {
             return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
@@ -1735,8 +1734,9 @@ impl PyRefgetStore {
     ///     >>> store.enable_encoding()   # Back to Encoded
     ///
     /// Raises:
-    ///     ValueError: If a sequence cannot be encoded with its stored
-    ///         alphabet (see set_encoding_mode).
+    ///     ValueError: If the store is on disk and holds sequences, or a
+    ///         sequence cannot be encoded with its stored alphabet (see
+    ///         set_encoding_mode).
     fn enable_encoding(&self, py: Python<'_>) -> PyResult<()> {
         self.with_store(py, |s| s.enable_encoding())
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{e:#}")))
@@ -1748,8 +1748,13 @@ impl PyRefgetStore {
     /// Example:
     ///     >>> store = RefgetStore.in_memory()
     ///     >>> store.disable_encoding()  # Switch to Raw mode
-    fn disable_encoding(&self, py: Python<'_>) {
-        self.with_store(py, |s| s.disable_encoding());
+    ///
+    /// Raises:
+    ///     ValueError: If the store is on disk and holds sequences (see
+    ///         set_encoding_mode).
+    fn disable_encoding(&self, py: Python<'_>) -> PyResult<()> {
+        self.with_store(py, |s| s.disable_encoding())
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{e:#}")))
     }
 
     /// Set whether to suppress progress output.

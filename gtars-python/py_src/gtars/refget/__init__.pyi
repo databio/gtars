@@ -725,6 +725,8 @@ class RefgetStore:
             mode: The storage mode to switch to (StorageMode.Raw or StorageMode.Encoded).
 
         Raises:
+            ValueError: If the store is on disk and holds sequences. Choose the
+                mode when you create the store, before adding sequences.
             ValueError: If a sequence cannot be encoded with its stored
                 alphabet. The store's alphabet metadata is wrong and the store
                 must be re-imported. The store is left unchanged.
@@ -743,8 +745,9 @@ class RefgetStore:
         Re-encodes any existing Raw sequences in memory.
 
         Raises:
-            ValueError: If a sequence cannot be encoded with its stored
-                alphabet (see set_encoding_mode).
+            ValueError: If the store is on disk and holds sequences, or a
+                sequence cannot be encoded with its stored alphabet (see
+                set_encoding_mode).
 
         Example::
 
@@ -758,6 +761,10 @@ class RefgetStore:
         """Disable encoding, use raw byte storage.
 
         Decodes any existing Encoded sequences in memory.
+
+        Raises:
+            ValueError: If the store is on disk and holds sequences (see
+                set_encoding_mode).
 
         Example::
 

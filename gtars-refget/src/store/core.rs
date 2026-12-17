@@ -405,9 +405,10 @@ impl RefgetStore {
 
     /// Change the storage mode.
     ///
-    /// Switching to Encoded fails, leaving the store unchanged, if a sequence
-    /// cannot be encoded with its stored alphabet. The store must then be
-    /// re-imported.
+    /// Fails, leaving the store unchanged, if the store is on disk and holds
+    /// sequences: choose the mode when you create the store. Switching to
+    /// Encoded also fails if a sequence cannot be encoded with its stored
+    /// alphabet. The store must then be re-imported.
     pub fn set_encoding_mode(&mut self, new_mode: StorageMode) -> Result<()> {
         self.inner.set_encoding_mode(new_mode)
     }
@@ -434,14 +435,16 @@ impl RefgetStore {
         self.inner.compact_with(opts)
     }
 
-    /// Enable 2-bit encoding for space efficiency.
+    /// Enable 2-bit encoding for space efficiency. Fails like
+    /// [`Self::set_encoding_mode`].
     pub fn enable_encoding(&mut self) -> Result<()> {
         self.inner.enable_encoding()
     }
 
-    /// Disable encoding, use raw byte storage.
-    pub fn disable_encoding(&mut self) {
-        self.inner.disable_encoding();
+    /// Disable encoding, use raw byte storage. Fails like
+    /// [`Self::set_encoding_mode`].
+    pub fn disable_encoding(&mut self) -> Result<()> {
+        self.inner.disable_encoding()
     }
 
     /// Enable disk persistence for this store.

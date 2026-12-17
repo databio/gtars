@@ -67,7 +67,7 @@ pub fn create_refget_cli() -> Command {
                     Arg::new("force")
                         .long("force")
                         .action(ArgAction::SetTrue)
-                        .help("Overwrite existing collections/sequences in the store. Does not lift --standalone-file-limit."),
+                        .help("Import collections again even if the store already has them. Does not rewrite sequences it already holds. Does not lift --standalone-file-limit."),
                 )
                 .arg(
                     Arg::new("standalone_file_limit")

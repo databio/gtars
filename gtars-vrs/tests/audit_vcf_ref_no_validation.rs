@@ -44,7 +44,7 @@ fn build_readonly_store() -> (
     .unwrap();
 
     let mut store = RefgetStore::in_memory();
-    store.disable_encoding();
+    store.disable_encoding().unwrap();
     store
         .add_sequence_collection_from_fasta(&fasta_path, FastaImportOptions::new())
         .unwrap();

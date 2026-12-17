@@ -1062,7 +1062,7 @@ mod transcript_tests {
         let record = digest_sequence(name, bases.as_bytes());
         let key = record.metadata().sha512t24u.clone();
         let mut store = RefgetStore::in_memory();
-        store.disable_encoding();
+        store.disable_encoding().unwrap();
         store.add_sequence_record(record, true).unwrap();
         (store.into_readonly(), key)
     }

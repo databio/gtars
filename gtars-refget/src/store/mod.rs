@@ -153,7 +153,7 @@ mod nofs_tests {
 
         assert_eq!(store.mode, StorageMode::Encoded);
 
-        store.disable_encoding();
+        store.disable_encoding().unwrap();
         assert_eq!(store.mode, StorageMode::Raw);
         store.enable_encoding().unwrap();
         assert_eq!(store.mode, StorageMode::Encoded);

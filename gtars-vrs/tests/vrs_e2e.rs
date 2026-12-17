@@ -45,7 +45,7 @@ fn test_vcf_to_vrs_ids_end_to_end() {
 
     // Load FASTA into RefgetStore
     let mut store = RefgetStore::in_memory();
-    store.disable_encoding(); // Use raw mode for simplicity
+    store.disable_encoding().unwrap(); // Use raw mode for simplicity
     store
         .add_sequence_collection_from_fasta(&fasta_path, FastaImportOptions::new())
         .unwrap();

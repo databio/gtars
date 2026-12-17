@@ -154,8 +154,9 @@ pub fn enable_encoding_store(store_ptr: Robj) -> extendr_api::Result<()> {
 #[extendr]
 pub fn disable_encoding_store(store_ptr: Robj) -> extendr_api::Result<()> {
     with_store!(store_ptr, store, {
-        store.disable_encoding();
-        Ok(())
+        store
+            .disable_encoding()
+            .map_err(|e| extendr_api::Error::Other(format!("Error disabling encoding: {e:#}")))
     })
 }
 

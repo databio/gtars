@@ -141,7 +141,7 @@ fn build_store_and_provider() -> (RefgetStore, MockProvider, String, tempfile::T
     std::fs::write(&fasta_path, fasta_content).unwrap();
 
     let mut store = RefgetStore::in_memory();
-    store.disable_encoding();
+    store.disable_encoding().unwrap();
     store
         .add_sequence_collection_from_fasta(&fasta_path, FastaImportOptions::new())
         .unwrap();

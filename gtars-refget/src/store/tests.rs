@@ -169,7 +169,7 @@ fn test_mode_switching() {
     // Test Raw -> Encoded
     {
         let mut store = RefgetStore::in_memory();
-        store.disable_encoding();
+        store.disable_encoding().unwrap();
         store
             .add_sequence_collection_from_fasta(&temp_fasta_path, FastaImportOptions::new())
             .unwrap();
@@ -194,7 +194,7 @@ fn test_mode_switching() {
         assert_eq!(store.loaded_bytes(chr1_key).unwrap().len(), 3);
         let seq_before = store.get_sequence(&chr1_sha).unwrap().decode().unwrap();
 
-        store.disable_encoding();
+        store.disable_encoding().unwrap();
 
         assert_eq!(store.loaded_bytes(chr1_key).unwrap(), b"ATGCATGCATGC");
         let seq_after = store.get_sequence(&chr1_sha).unwrap().decode().unwrap();
@@ -1208,7 +1208,7 @@ fn test_on_disk_smart_constructor() {
 
     let cache_path_raw = temp_dir.path().join("store_raw");
     let mut store3 = RefgetStore::on_disk(&cache_path_raw).unwrap();
-    store3.disable_encoding();
+    store3.disable_encoding().unwrap();
     assert_eq!(store3.mode, StorageMode::Raw);
     store3
         .add_sequence_collection_from_fasta(&temp_fasta, FastaImportOptions::new())
@@ -2587,7 +2587,7 @@ fn test_import_collection_mode_mismatch_error() {
     // Create source store in Raw mode
     let mut source = RefgetStore::on_disk(source_dir.path()).unwrap();
     source.set_quiet(true);
-    source.disable_encoding();
+    source.disable_encoding().unwrap();
     let (meta, _) = source
         .add_sequence_collection_from_fasta(&fasta, FastaImportOptions::new())
         .unwrap();
@@ -3544,7 +3544,7 @@ fn run_fd_cache_eviction_for_mode(raw: bool) {
     // Build the store on disk.
     let mut builder = RefgetStore::on_disk(&store_path).unwrap();
     if raw {
-        builder.disable_encoding();
+        builder.disable_encoding().unwrap();
     }
     let (coll_meta, _) = builder
         .add_sequence_collection_from_fasta(&fasta, FastaImportOptions::new())
@@ -4228,7 +4228,7 @@ fn run_get_substrings_matches_for_mode(raw: bool) {
 
     let mut builder = RefgetStore::on_disk(&store_path).unwrap();
     if raw {
-        builder.disable_encoding();
+        builder.disable_encoding().unwrap();
     }
     let (coll_meta, _) = builder
         .add_sequence_collection_from_fasta(&fasta, FastaImportOptions::new())
@@ -6327,7 +6327,7 @@ mod packed_layout {
         let mut s = RefgetStore::on_disk_packed(dir).unwrap();
         s.set_quiet(true);
         if raw {
-            s.disable_encoding();
+            s.disable_encoding().unwrap();
         }
         if let Some(c) = cap {
             s.set_pack_cap_bytes(c);
@@ -6345,7 +6345,7 @@ mod packed_layout {
         let mut s = RefgetStore::on_disk(dir).unwrap();
         s.set_quiet(true);
         if raw {
-            s.disable_encoding();
+            s.disable_encoding().unwrap();
         }
         s.add_sequence_collection_from_fasta(fasta, FastaImportOptions::new().jobs(1))
             .unwrap();
@@ -7675,4 +7675,14 @@ fn test_copy_record_between_stores_of_different_modes() {
         target.add_sequence_record(source.get_sequence(&digest).unwrap(), false).unwrap();
         assert_eq!(target.get_substring(&digest, 0, 100).unwrap(), letters, "{from:?} to {to:?}");
     }
+}
+
+#[test]
+fn test_mode_switch_refused_on_disk_with_sequences() {
+    let dir = tempdir().unwrap();
+    let mut store = RefgetStore::on_disk(dir.path()).unwrap();
+    store.ingest_sequence("s", b"ACGTACGTACGT").unwrap();
+
+    assert!(store.set_encoding_mode(StorageMode::Raw).is_err());
+    assert_eq!(store.storage_mode(), StorageMode::Encoded);
 }
