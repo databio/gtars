@@ -28,7 +28,7 @@
 //! assert_eq!(&output, b"Hello, world!");
 //! ```
 
-use flate2::write::GzDecoder;
+use flate2::write::MultiGzDecoder;
 use std::io::{self, Write};
 
 /// Internal state for format detection
@@ -37,8 +37,8 @@ enum WriterState<W: Write> {
     Detecting(W),
     /// Plain data (uncompressed) - pass through directly
     Plain(W),
-    /// Gzipped data - decompress via GzDecoder
-    Gzipped(GzDecoder<W>),
+    /// Gzipped data - decompress every gzip member (bgzip files have many)
+    Gzipped(MultiGzDecoder<W>),
     /// Consumed (after finish())
     Consumed,
 }
@@ -46,7 +46,7 @@ enum WriterState<W: Write> {
 /// A writer wrapper that auto-detects gzip compression and decompresses transparently.
 ///
 /// On the first write, examines magic bytes to detect gzip format:
-/// - If bytes start with 0x1f 0x8b (gzip magic), wraps inner writer in GzDecoder
+/// - If bytes start with 0x1f 0x8b (gzip magic), wraps inner writer in MultiGzDecoder
 /// - Otherwise, passes data through directly to inner writer
 ///
 /// This is useful for streaming scenarios where you receive data in chunks
@@ -127,7 +127,7 @@ impl<W: Write> Write for AutoDecompressWriter<W> {
                 let is_gzipped = buf.len() >= 2 && buf[0] == 0x1f && buf[1] == 0x8b;
 
                 if is_gzipped {
-                    self.state = WriterState::Gzipped(GzDecoder::new(inner));
+                    self.state = WriterState::Gzipped(MultiGzDecoder::new(inner));
                 } else {
                     self.state = WriterState::Plain(inner);
                 }

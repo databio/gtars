@@ -185,7 +185,7 @@ mod tests {
         println!("Time taken to load: {:.2?}", duration);
 
         let mut store2 = RefgetStore::in_memory();
-        store2.disable_encoding(); // Switch to Raw mode
+        store2.disable_encoding().unwrap(); // Switch to Raw mode
         store2
             .add_sequence_collection_from_fasta(&fasta_path, FastaImportOptions::new())
             .unwrap();

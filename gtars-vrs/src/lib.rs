@@ -44,8 +44,8 @@ pub use provider::{NoTranscriptProvider, ProviderError, TranscriptProvider};
 pub use provider::TxProvider;
 // WASM-safe VCF surface: parsing + the reader-generic readonly streaming core.
 pub use vcf_core::{
-    ParsedRecord, VrsResult, compute_vrs_ids_streaming_readonly_from_reader, is_real_alt,
-    parse_vcf_record,
+    ParsedRecord, SkippedLines, VcfSummary, VrsResult,
+    compute_vrs_ids_streaming_readonly_from_reader, is_real_alt, parse_vcf_record,
 };
 #[cfg(feature = "filesystem")]
 pub use vcf::{

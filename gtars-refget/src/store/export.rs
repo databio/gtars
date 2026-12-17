@@ -306,8 +306,8 @@ fn retrieve_substring_for_region<K: AsRef<[u8]>>(
     if *previous_parsed_chr != parsed_chr {
         *previous_parsed_chr = parsed_chr.clone();
 
-        let result = store
-            .get_sequence_by_name(collection_digest, &parsed_chr)
+        let member = store
+            .member_by_name(collection_digest, &parsed_chr)
             .map_err(|e| {
                 anyhow!(
                     "{}: sequence '{}' not found in collection '{}': {}",
@@ -318,7 +318,7 @@ fn retrieve_substring_for_region<K: AsRef<[u8]>>(
                 )
             })?;
 
-        *current_seq_digest = result.metadata().sha512t24u.clone();
+        *current_seq_digest = member.seq().sha512t24u().to_string();
     }
 
     let retrieved_substring = store

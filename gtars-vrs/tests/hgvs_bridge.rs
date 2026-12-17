@@ -139,6 +139,7 @@ impl TranscriptProvider for MockProvider {
         match gene {
             "GENE_FWD" => Some(TX_FWD.to_string()),
             "GENE_REV" => Some(TX_REV.to_string()),
+            "chrna1" => Some(TX_FWD.to_string()),
             _ => None,
         }
     }
@@ -159,7 +160,7 @@ fn build_store_and_provider() -> (RefgetStore, MockProvider, String, tempfile::T
     std::fs::write(&fasta_path, fasta_content).unwrap();
 
     let mut store = RefgetStore::in_memory();
-    store.disable_encoding();
+    store.disable_encoding().unwrap();
     store
         .add_sequence_collection_from_fasta(&fasta_path, FastaImportOptions::new())
         .unwrap();
@@ -168,7 +169,7 @@ fn build_store_and_provider() -> (RefgetStore, MockProvider, String, tempfile::T
     let collection_digest = store
         .iter_collections()
         .next()
-        .map(|c| c.metadata.digest.clone())
+        .map(|c| c.unwrap().metadata.digest.clone())
         .expect("collection");
 
     let coll = store.get_collection(&collection_digest).unwrap();
@@ -479,13 +480,21 @@ fn err_unknown_gene() {
     let (mut store, provider, coll, _temp) = build_store_and_provider();
     let err = hgvs_str_to_vrs_id("BOGUSGENE:c.1A>T", &provider, &mut store, &coll, VrsVersion::V2_0).unwrap_err();
     assert!(
-        matches!(
-            err,
-            BridgeError::Provider(ProviderError::NoManeTranscript(_))
-        ),
+        matches!(err, BridgeError::UnknownTranscript(_)),
         "got {:?}",
         err
     );
+}
+
+/// A name is looked up, as a transcript and then as a gene, whatever it looks
+/// like: `chrna1` is a gene, not a chromosome.
+#[test]
+fn hgvs_names_are_looked_up() {
+    let (mut store, provider, coll, _temp) = build_store_and_provider();
+    let mut id = |s| hgvs_str_to_vrs_id(s, &provider, &mut store, &coll, VrsVersion::V2_0).map(|b| b.value);
+    let by_transcript = id("NM_FWD.1:c.2C>T").unwrap();
+    assert_eq!(id("chrna1:c.2C>T").unwrap(), by_transcript);
+    assert!(matches!(id("NOPE:c.2C>T"), Err(BridgeError::UnknownTranscript(_))));
 }
 
 // ── Allele construction (non-normalized) ────────────────────────────────

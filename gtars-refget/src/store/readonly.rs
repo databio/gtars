@@ -12,10 +12,10 @@ use super::catalog::{Catalog, CollRow, MemberView, NewMember, SeqCore, SeqRow, S
 
 use anyhow::{anyhow, Context, Result};
 
-use crate::collection::SequenceRecordExt;
+use crate::collection::SequenceMetadataExt;
 use crate::digest::lookup_alphabet;
 use crate::digest::{SequenceCollectionMetadata, SequenceMetadata, SequenceRecord};
-use crate::digest::{decode_string_from_bytes, decode_substring_from_bytes, encode_sequence, StreamingDecoder};
+use crate::digest::{decode_string_from_bytes, decode_substring_from_bytes, SequenceEncoder, StreamingDecoder};
 use crate::digest::{byte_range_for_bases, decode_substring_from_bytes_at_offset};
 use crate::hashkeyable::{DigestKey, HashKeyable, key_to_digest_string};
 use crate::seqcol::metadata_matches_attribute;
@@ -103,6 +103,72 @@ fn check_range(start: usize, end: usize, length: usize) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Error unless `bytes` has the size that a sequence with this metadata has in
+/// `form`. The size of a Zstd frame depends on its content, so any size passes.
+fn check_size(form: StorageMode, meta: &SequenceMetadata, bytes: &[u8]) -> Result<()> {
+    let expected = meta.disk_size(&form);
+    if form != StorageMode::Zstd && bytes.len() != expected {
+        return Err(anyhow!(
+            "sequence {} ({}) has {} bytes, but {} {} letters in {:?} form take {}",
+            meta.sha512t24u,
+            meta.name,
+            bytes.len(),
+            meta.length,
+            meta.alphabet,
+            form,
+            expected
+        ));
+    }
+    Ok(())
+}
+
+/// Plain letters -> the bytes a store of this mode keeps.
+pub(crate) fn to_stored(
+    mode: StorageMode,
+    meta: &SequenceMetadata,
+    letters: Arc<Vec<u8>>,
+) -> Result<Arc<Vec<u8>>> {
+    match mode {
+        StorageMode::Raw => Ok(letters),
+        StorageMode::Encoded => {
+            let mut encoder = SequenceEncoder::new(meta.alphabet, letters.len());
+            encoder.update(&letters);
+            let packed = encoder.finalize().with_context(|| {
+                format!(
+                    "encoding sequence {} ({}) with alphabet {}",
+                    meta.sha512t24u, meta.name, meta.alphabet
+                )
+            })?;
+            Ok(Arc::new(packed))
+        }
+        StorageMode::Zstd => zstd::encode_all(&letters[..], super::ZSTD_STORAGE_LEVEL)
+            .map(Arc::new)
+            .with_context(|| format!("compressing sequence {}", meta.sha512t24u)),
+    }
+}
+
+/// The bytes a store of this mode keeps -> plain letters.
+fn from_stored(
+    mode: StorageMode,
+    meta: &SequenceMetadata,
+    stored: Arc<Vec<u8>>,
+) -> Result<Arc<Vec<u8>>> {
+    check_size(mode, meta, &stored)?;
+    match mode {
+        StorageMode::Raw => Ok(stored),
+        StorageMode::Encoded => {
+            let alphabet = lookup_alphabet(&meta.alphabet);
+            Ok(Arc::new(decode_string_from_bytes(&stored, meta.length, alphabet)))
+        }
+        StorageMode::Zstd => {
+            let letters = zstd::decode_all(&stored[..])
+                .with_context(|| format!("decompressing sequence {}", meta.sha512t24u))?;
+            check_size(StorageMode::Raw, meta, &letters)?;
+            Ok(Arc::new(letters))
+        }
+    }
 }
 
 /// Batch size at which `get_substrings` against a *remote-only* sequence stops
@@ -1119,24 +1185,45 @@ impl ReadonlyRefgetStore {
         self.loaded.get(&row).cloned()
     }
 
-    /// Owned record for a sequence row, with its store-wide label. Bytes are an
-    /// `Arc` bump, not a copy.
-    pub(crate) fn seq_record(&self, row: SeqRow) -> SequenceRecord {
-        let metadata = self.catalog.seq(row).to_metadata();
-        match self.loaded_arc(row) {
-            Some(sequence) => SequenceRecord::Full { metadata, sequence },
-            None => SequenceRecord::Stub(metadata),
-        }
+    /// Owned record for a sequence row, with its store-wide label and, if the
+    /// sequence is loaded, its letters. Unless the store is in Raw mode, that
+    /// unpacks the whole sequence, so callers that need only metadata must use
+    /// [`Self::sequence_view`] instead.
+    pub(crate) fn seq_record(&self, row: SeqRow) -> Result<SequenceRecord> {
+        self.record_with_letters(self.catalog.seq(row).to_metadata(), row)
     }
 
     /// Owned record for a collection member: THIS collection's name and
-    /// description, the shared bytes.
-    pub(crate) fn member_record(&self, m: MemberView<'_>) -> SequenceRecord {
-        let metadata = m.to_metadata();
-        match self.loaded_arc(m.seq_row()) {
-            Some(sequence) => SequenceRecord::Full { metadata, sequence },
+    /// description, the shared letters. Costs the same as [`Self::seq_record`].
+    pub(crate) fn member_record(&self, m: MemberView<'_>) -> Result<SequenceRecord> {
+        self.record_with_letters(m.to_metadata(), m.seq_row())
+    }
+
+    fn record_with_letters(&self, metadata: SequenceMetadata, row: SeqRow) -> Result<SequenceRecord> {
+        Ok(match self.loaded_arc(row) {
+            Some(stored) => {
+                let sequence = from_stored(self.mode, &metadata, stored)?;
+                SequenceRecord::Full { metadata, sequence }
+            }
             None => SequenceRecord::Stub(metadata),
-        }
+        })
+    }
+
+    /// A loaded collection whose records hold only metadata, even for loaded
+    /// sequences. Unlike [`Self::get_collection`] it unpacks nothing.
+    pub(crate) fn get_collection_stubs(
+        &self,
+        collection_digest: &str,
+    ) -> Result<crate::digest::SequenceCollection> {
+        let c = self.loaded_coll_row(collection_digest)?;
+        Ok(crate::digest::SequenceCollection {
+            metadata: self.catalog.coll_meta(c).clone(),
+            sequences: self
+                .catalog
+                .members(c)
+                .map(|m| SequenceRecord::Stub(m.to_metadata()))
+                .collect(),
+        })
     }
 
     /// Insert (or, with `force`, relabel) a sequence and optionally its bytes.
@@ -1320,81 +1407,40 @@ impl ReadonlyRefgetStore {
     /// alphabet metadata is wrong (written by an older gtars) and the store
     /// must be re-imported. On error the store is left unchanged.
     ///
-    /// For a disk-backed PACKED store that already holds sequences, changing the
-    /// mode is refused with an error: the packed bytes on disk are in the
-    /// current mode, and re-encoding only the resident records would desync
-    /// them from the packs. Mode is fixed at creation for a populated packed
-    /// store. (An empty packed store, before any import, may still switch,
-    /// since there are no packed bytes to desync.)
+    /// A store on disk that already holds sequences refuses a change of mode:
+    /// its files are in the current mode, and only sequences in memory are
+    /// converted here, so every file would be misread. Choose the mode when you
+    /// create the store. (A store on disk with no sequences yet may still
+    /// switch.)
     pub fn set_encoding_mode(&mut self, new_mode: StorageMode) -> Result<()> {
         if self.mode == new_mode {
             return Ok(());
         }
-        if self.persist_to_disk
-            && self.layout == Layout::Packed
-            && self.catalog.n_sequences() > 0
-        {
+        // A remote store loads its sequence index late, so one that is not
+        // loaded yet counts as holding sequences.
+        let has_files = self.local_path.is_some() || self.remote_source.is_some();
+        if has_files && (self.catalog.n_sequences() > 0 || !self.sequence_index_loaded) {
             return Err(anyhow!(
-                "refusing to change storage mode on a populated packed store \
-                 (would desync the packs); mode stays {:?}",
+                "cannot change the storage mode of a store on disk that holds sequences: \
+                 its files are in {:?} mode. Choose the mode when you create the store, \
+                 before adding sequences",
                 self.mode
             ));
         }
-        let old_mode = self.mode;
-
-        let encode = |metadata: &SequenceMetadata, ascii: &[u8]| -> Result<Vec<u8>> {
-            let alphabet = lookup_alphabet(&metadata.alphabet);
-            encode_sequence(ascii, alphabet).map_err(|e| {
-                anyhow::anyhow!(
-                    "cannot encode sequence {} ({}): {e}. The stored alphabet \
-                     metadata is wrong; re-import this store.",
-                    metadata.sha512t24u,
-                    metadata.name
-                )
-            })
-        };
 
         // Convert everything first, then swap in, so an error leaves the store
         // untouched rather than half converted.
-        let mut converted: Vec<(SeqRow, Vec<u8>)> = Vec::new();
-        for (key, sequence) in self.loaded.iter() {
-            let owned_meta = self.catalog.seq(*key).to_metadata();
-            let metadata = &owned_meta;
-            let new_bytes = match (old_mode, new_mode) {
-                (StorageMode::Raw, StorageMode::Encoded) => encode(metadata, &sequence[..])?,
-                (StorageMode::Encoded, StorageMode::Raw) => {
-                    let alphabet = lookup_alphabet(&metadata.alphabet);
-                    decode_string_from_bytes(&sequence[..], metadata.length, alphabet)
-                }
-                // Zstd conversions: normalize through ASCII. The stored
-                // body for Zstd is the whole-record zstd frame.
-                (StorageMode::Raw, StorageMode::Zstd) => {
-                    zstd::encode_all(&sequence[..], super::ZSTD_STORAGE_LEVEL)
-                        .expect("zstd encode during mode switch")
-                }
-                (StorageMode::Zstd, StorageMode::Raw) => {
-                    zstd::decode_all(&sequence[..]).expect("zstd decode during mode switch")
-                }
-                (StorageMode::Encoded, StorageMode::Zstd) => {
-                    let alphabet = lookup_alphabet(&metadata.alphabet);
-                    let ascii =
-                        decode_string_from_bytes(&sequence[..], metadata.length, alphabet);
-                    zstd::encode_all(&ascii[..], super::ZSTD_STORAGE_LEVEL)
-                        .expect("zstd encode during mode switch")
-                }
-                (StorageMode::Zstd, StorageMode::Encoded) => {
-                    let ascii = zstd::decode_all(&sequence[..])
-                        .expect("zstd decode during mode switch");
-                    encode(metadata, &ascii[..])?
-                }
-                _ => continue,
-            };
-            converted.push((*key, new_bytes));
+        let mut converted: Vec<(SeqRow, Arc<Vec<u8>>)> = Vec::with_capacity(self.loaded.len());
+        for (&row, stored) in &self.loaded {
+            let metadata = self.catalog.seq(row).to_metadata();
+            let letters = from_stored(self.mode, &metadata, Arc::clone(stored))?;
+            let bytes = to_stored(new_mode, &metadata, letters).context(
+                "cannot change the storage mode. The stored alphabet metadata is wrong; \
+                 re-import this store",
+            )?;
+            converted.push((row, bytes));
         }
-
-        for (key, new_bytes) in converted {
-            self.loaded.insert(key, std::sync::Arc::new(new_bytes));
-        }
+        self.loaded.extend(converted);
 
         self.mode = new_mode;
         Ok(())
@@ -1402,16 +1448,19 @@ impl ReadonlyRefgetStore {
 
     /// Enable 2-bit encoding for space efficiency.
     ///
-    /// Fails, leaving the store unchanged, if a sequence cannot be encoded
-    /// with its stored alphabet (see [`set_encoding_mode`](Self::set_encoding_mode)).
+    /// Fails, leaving the store unchanged, if the store is on disk and holds
+    /// sequences, or if a sequence cannot be encoded with its stored alphabet
+    /// (see [`set_encoding_mode`](Self::set_encoding_mode)).
     pub fn enable_encoding(&mut self) -> Result<()> {
         self.set_encoding_mode(StorageMode::Encoded)
     }
 
     /// Disable encoding, use raw byte storage.
-    pub fn disable_encoding(&mut self) {
+    ///
+    /// Fails, leaving the store unchanged, if the store is on disk and holds
+    /// sequences (see [`set_encoding_mode`](Self::set_encoding_mode)).
+    pub fn disable_encoding(&mut self) -> Result<()> {
         self.set_encoding_mode(StorageMode::Raw)
-            .expect("switching to Raw never encodes, so it cannot fail");
     }
 
     /// Enable disk persistence for this store.
@@ -1526,112 +1575,81 @@ impl ReadonlyRefgetStore {
         Ok(())
     }
 
-    /// Pack a raw ASCII record when the store uses encoded storage.
+    /// Digest and insert a sequence given as letters.
     ///
-    /// Raw and packed forms are distinguished by their expected lengths, so a
-    /// single-base sequence is ambiguous. Use [`ingest_sequence`](Self::ingest_sequence)
-    /// when the input is known to be raw; it handles that case explicitly.
-    fn pack_raw_ascii_for_encoded_mode(&self, sr: SequenceRecord) -> Result<SequenceRecord> {
-        if self.mode != StorageMode::Encoded {
-            return Ok(sr);
-        }
-        match sr {
-            SequenceRecord::Full { metadata, sequence } => {
-                let alphabet = lookup_alphabet(&metadata.alphabet);
-                let bps = alphabet.bits_per_symbol;
-                let expected_encoded = metadata.length.saturating_mul(bps).div_ceil(8);
-                let looks_raw = sequence.len() == metadata.length
-                    && sequence.len() != expected_encoded
-                    && sequence.is_ascii();
-                if looks_raw {
-                    let packed = encode_sequence(&sequence[..], alphabet).with_context(|| {
-                        format!(
-                            "encoding sequence {} ({}) with alphabet {}",
-                            metadata.sha512t24u, metadata.name, metadata.alphabet
-                        )
-                    })?;
-                    Ok(SequenceRecord::Full {
-                        metadata,
-                        sequence: std::sync::Arc::new(packed),
-                    })
-                } else {
-                    Ok(SequenceRecord::Full { metadata, sequence })
-                }
-            }
-            stub @ SequenceRecord::Stub(_) => Ok(stub),
-        }
-    }
-
-    /// Digest and insert raw bytes using the store's native encoding.
-    ///
-    /// Because the input is known to be raw, this method also handles
-    /// single-base sequences, whose raw and packed lengths are identical.
     /// Input is normalized in the same way as `digest_sequence`.
     pub fn ingest_sequence(&mut self, name: &str, bytes: &[u8]) -> Result<String> {
         let record = crate::digest::digest_sequence(name, bytes);
         let digest = record.metadata().sha512t24u.clone();
-
-        let record = match record {
-            SequenceRecord::Full { metadata, sequence } if self.mode == StorageMode::Encoded => {
-                let alphabet = lookup_alphabet(&metadata.alphabet);
-                let packed = encode_sequence(&sequence[..], alphabet).with_context(|| {
-                    format!("encoding sequence {} ({})", metadata.sha512t24u, metadata.name)
-                })?;
-                SequenceRecord::Full {
-                    metadata,
-                    sequence: std::sync::Arc::new(packed),
-                }
-            }
-            other => other,
-        };
-
         self.add_sequence_record(record, false)?;
         Ok(digest)
     }
 
     /// Adds a SequenceRecord directly to the store without collection association.
     ///
-    /// Raw ASCII records are packed when the store uses encoded storage.
-    /// Already-packed records are stored unchanged.
+    /// The record holds the sequence's letters, and the store converts them to
+    /// its own form. A record whose data is not one byte per letter is refused.
+    /// Use [`add_encoded_sequence`](Self::add_encoded_sequence) for bytes that
+    /// are already packed.
     pub fn add_sequence_record(&mut self, sr: SequenceRecord, force: bool) -> Result<()> {
-        let sr = self.pack_raw_ascii_for_encoded_mode(sr)?;
-
-        let metadata = sr.metadata();
-        let key = metadata.sha512t24u.to_key();
-
-        // Records must now match the store's native representation: ASCII in
-        // Raw mode or the alphabet's packed size in Encoded mode.
-        debug_assert!(
-            match &sr {
-                SequenceRecord::Full { metadata, sequence } => match self.mode {
-                    StorageMode::Raw => sequence.is_ascii(),
-                    StorageMode::Encoded => {
-                        let bps = lookup_alphabet(&metadata.alphabet).bits_per_symbol;
-                        sequence.len() == metadata.length.saturating_mul(bps).div_ceil(8)
-                    }
-                    StorageMode::Zstd => true, // zstd bytes have no simple invariant to check
-                },
-                SequenceRecord::Stub(_) => true,
-            },
-            "add_sequence_record: sequence bytes must be stored in the store's native encoding (ASCII in Raw mode, packed to the alphabet's encoded size in Encoded mode)"
-        );
-
-        // A dedup hit records NOTHING: the row is already in memory, which for a
-        // disk-backed store means it is already in `sequences.rgsi`. Re-asserting
-        // it would put a row this handle did not produce back into the delta.
-        if !force && self.catalog.find_sha(&metadata.sha512t24u).is_some() {
-            return Ok(());
-        }
-
-        // In Zstd mode the caller passes the ASCII record body (per contract,
-        // "do not 2-bit pre-pack, let zstd own the entropy"); the store owns the
-        // whole-record zstd compression here so the on-disk / in-memory body is
-        // the compressed frame. Reads decompress the whole frame and slice.
-        let sr = self.compress_record_for_storage(sr)?;
-        let (metadata, bytes) = match sr {
+        let (metadata, letters) = match sr {
             SequenceRecord::Full { metadata, sequence } => (metadata, Some(sequence)),
             SequenceRecord::Stub(metadata) => (metadata, None),
         };
+        if let Some(letters) = &letters {
+            check_size(StorageMode::Raw, &metadata, letters)?;
+        }
+        if !force && self.holds_sequence(&metadata) {
+            return Ok(());
+        }
+        let stored = letters.map(|l| to_stored(self.mode, &metadata, l)).transpose()?;
+        self.add_stored_sequence(metadata, stored)
+    }
+
+    /// Adds a sequence whose letters are already packed with the alphabet in
+    /// `metadata`, as [`encode_sequence`](crate::digest::encode_sequence) does.
+    ///
+    /// An Encoded store keeps the bytes as they are. Any other store unpacks
+    /// them and converts them to its own form. Bytes that are not the packed
+    /// size of `metadata.length` letters are refused.
+    pub fn add_encoded_sequence(
+        &mut self,
+        metadata: SequenceMetadata,
+        packed: Vec<u8>,
+        force: bool,
+    ) -> Result<()> {
+        check_size(StorageMode::Encoded, &metadata, &packed)?;
+        if !force && self.holds_sequence(&metadata) {
+            return Ok(());
+        }
+        let packed = Arc::new(packed);
+        let stored = match self.mode {
+            StorageMode::Encoded => packed,
+            mode => {
+                let letters = from_stored(StorageMode::Encoded, &metadata, packed)?;
+                to_stored(mode, &metadata, letters)?
+            }
+        };
+        self.add_stored_sequence(metadata, Some(stored))
+    }
+
+    /// Whether the store already has this sequence, so adding it again without
+    /// `force` is a no-op. Such a dedup hit records NOTHING: the row is already
+    /// in memory, which for a disk-backed store means it is already in
+    /// `sequences.rgsi`. Re-asserting it would put a row this handle did not
+    /// produce back into the delta.
+    fn holds_sequence(&self, metadata: &SequenceMetadata) -> bool {
+        self.catalog.find_sha(&metadata.sha512t24u).is_some()
+    }
+
+    /// Insert or overwrite a sequence whose bytes, if given, are already in
+    /// this store's form, and write them if the store is on disk.
+    fn add_stored_sequence(
+        &mut self,
+        metadata: SequenceMetadata,
+        bytes: Option<Arc<Vec<u8>>>,
+    ) -> Result<()> {
+        let key = metadata.sha512t24u.to_key();
 
         let writes_bytes = self.persist_to_disk && self.local_path.is_some() && bytes.is_some();
         // What the insert below changes, so a failed byte write can put it
@@ -1692,27 +1710,7 @@ impl ReadonlyRefgetStore {
         Ok(())
     }
 
-    /// For a `Zstd`-mode store, compress a `Full` record's ASCII body into a zstd
-    /// frame (the stored representation). A no-op for every other mode and for
-    /// `Stub` records. `metadata.length` stays the logical (ASCII) base count.
-    fn compress_record_for_storage(&self, sr: SequenceRecord) -> Result<SequenceRecord> {
-        if self.mode != StorageMode::Zstd {
-            return Ok(sr);
-        }
-        match sr {
-            SequenceRecord::Full { metadata, sequence } => {
-                let compressed = zstd::encode_all(&sequence[..], super::ZSTD_STORAGE_LEVEL)
-                    .context("zstd compression of sequence record failed")?;
-                Ok(SequenceRecord::Full {
-                    metadata,
-                    sequence: std::sync::Arc::new(compressed),
-                })
-            }
-            other => Ok(other),
-        }
-    }
-
-    /// Inserter-side half of [`add_sequence_record`](Self::add_sequence_record)
+    /// Inserter-side half of [`add_stored_sequence`](Self::add_stored_sequence)
     /// for the parallel streaming import: do the FAST in-memory dedup decision
     /// and catalog insert here (single inserter, so no race on the
     /// dedup truth), but DO NOT write the bytes to disk. Instead return the
@@ -1720,78 +1718,41 @@ impl ReadonlyRefgetStore {
     /// per-digest) `.seq` write to a bounded writer pool, or append the bytes
     /// to the session pack of a packed store.
     ///
+    /// `bytes` must already be in this store's form ([`to_stored`]).
+    ///
     /// Returns `Some((full_path, bytes))` when a write must be performed
-    /// (disk-backed store, `Full` record, and either a first occurrence or a
-    /// forced overwrite), or `None` when nothing needs to be written to disk
-    /// (in-memory mode, a `Stub`, or a dedup hit). The in-memory state is fully
+    /// (disk-backed store, and either a first occurrence or a forced
+    /// overwrite), or `None` when nothing needs to be written to disk
+    /// (in-memory mode or a dedup hit). The in-memory state is fully
     /// updated before returning, so dedup stays the single source of truth on
     /// the inserter thread.
     #[cfg_attr(not(feature = "filesystem"), allow(dead_code))]
-    pub(crate) fn add_sequence_record_deferred_write(
+    pub(crate) fn add_stored_sequence_deferred_write(
         &mut self,
-        sr: SequenceRecord,
+        metadata: SequenceMetadata,
+        bytes: Vec<u8>,
         force: bool,
     ) -> Result<Option<(PathBuf, Vec<u8>)>> {
-        let metadata = sr.metadata();
-        let key = metadata.sha512t24u.to_key();
-
-        // Dedup hit: nothing inserted, so nothing to record. See
-        // [`Self::add_sequence_record`].
-        if !force && self.catalog.find_sha(&metadata.sha512t24u).is_some() {
+        if !force && self.holds_sequence(&metadata) {
             return Ok(None);
         }
 
-        if self.persist_to_disk && self.local_path.is_some() {
-            match sr {
-                SequenceRecord::Full { metadata, sequence } => {
-                    // Insert the metadata NOW (reserve), so the dedup
-                    // decision is committed on the inserter thread. The caller
-                    // does the actual byte write.
-                    let full_path = self
-                        .sequence_file_path(&metadata.sha512t24u)
-                        .context("seqdata_path_template/local_path not set")?;
-                    self.insert_sequence(&metadata, None, true)?;
-                    self.record(|p| p.add_sequence(key));
-                    // INVARIANT: strong_count == 1 here — the Arc was just
-                    // constructed in the import pipeline (Arc::new in import.rs)
-                    // and no other owner exists at the point of this call, so
-                    // try_unwrap always succeeds and reclaims the buffer with zero
-                    // copy. The clone fallback is dead code / future-proofing only.
-                    debug_assert_eq!(
-                        std::sync::Arc::strong_count(&sequence),
-                        1,
-                        "sequence Arc must be uniquely owned for zero-copy reclaim"
-                    );
-                    let bytes = std::sync::Arc::try_unwrap(sequence)
-                        .unwrap_or_else(|arc| (*arc).clone());
-                    // Zstd mode: the caller handed us the ASCII body; compress the
-                    // whole record so the zstd frame is what gets written.
-                    let bytes = if self.mode == StorageMode::Zstd {
-                        zstd::encode_all(&bytes[..], super::ZSTD_STORAGE_LEVEL)
-                            .context("zstd compression of sequence record failed")?
-                    } else {
-                        bytes
-                    };
-                    return Ok(Some((full_path, bytes)));
-                }
-                SequenceRecord::Stub(s) => {
-                    self.insert_sequence(&s, None, true)?;
-                    self.record(|p| p.add_sequence(key));
-                    return Ok(None);
-                }
-            }
-        }
-
-        // In-memory (non-disk-backed): keep the resident body in the store's
-        // native form, so a Zstd store holds the compressed frame just like the
-        // disk-backed path returns compressed bytes above.
-        let (metadata, bytes) = match self.compress_record_for_storage(sr)? {
-            SequenceRecord::Full { metadata, sequence } => (metadata, Some(sequence)),
-            SequenceRecord::Stub(metadata) => (metadata, None),
+        let key = metadata.sha512t24u.to_key();
+        let write = if self.persist_to_disk && self.local_path.is_some() {
+            // Insert the metadata NOW (reserve), so the dedup decision is
+            // committed on the inserter thread. The caller does the actual
+            // byte write.
+            let full_path = self
+                .sequence_file_path(&metadata.sha512t24u)
+                .context("seqdata_path_template/local_path not set")?;
+            self.insert_sequence(&metadata, None, true)?;
+            Some((full_path, bytes))
+        } else {
+            self.insert_sequence(&metadata, Some(Arc::new(bytes)), true)?;
+            None
         };
-        self.insert_sequence(&metadata, bytes, true)?;
         self.record(|p| p.add_sequence(key));
-        Ok(None)
+        Ok(write)
     }
 
     // =========================================================================
@@ -1902,7 +1863,10 @@ impl ReadonlyRefgetStore {
             .map(|c| self.catalog.coll_meta(c))
     }
 
-    /// Get a collection with all its sequences loaded.
+    /// Get a collection, with the letters of every sequence that is loaded.
+    ///
+    /// Unless the store is in Raw mode, this unpacks each loaded sequence. Use
+    /// [`Self::collection_members`] for names, lengths and digests.
     pub fn get_collection(&self, collection_digest: &str) -> Result<crate::digest::SequenceCollection> {
         let c = self.loaded_coll_row(collection_digest)?;
         // Each result carries the per-collection name AND description, not the
@@ -1910,7 +1874,7 @@ impl ReadonlyRefgetStore {
         // collections. Only the bytes (and `fai`, if the member lacks it) come
         // from the sequence row.
         let sequences: Vec<SequenceRecord> =
-            self.catalog.members(c).map(|m| self.member_record(m)).collect();
+            self.catalog.members(c).map(|m| self.member_record(m)).collect::<Result<_>>()?;
         Ok(crate::digest::SequenceCollection {
             metadata: self.catalog.coll_meta(c).clone(),
             sequences,
@@ -2523,8 +2487,12 @@ impl ReadonlyRefgetStore {
         self.sequence_view(seq_digest).map(|v| v.to_metadata())
     }
 
-    /// Get a sequence by its SHA512t24u (or MD5) digest. Bytes, if loaded, are
-    /// shared (`Arc`), not copied.
+    /// Get a sequence by its SHA512t24u (or MD5) digest, with its letters if it
+    /// is loaded.
+    ///
+    /// Unless the store is in Raw mode, this unpacks the whole sequence. Use
+    /// [`Self::sequence_view`] for metadata and [`Self::is_sequence_loaded`] to
+    /// ask whether it is loaded.
     pub fn get_sequence<K: AsRef<[u8]>>(&self, seq_digest: K) -> Result<SequenceRecord> {
         let row = self.seq_row(seq_digest.as_ref()).ok_or_else(|| {
             anyhow!(
@@ -2532,7 +2500,7 @@ impl ReadonlyRefgetStore {
                 String::from_utf8_lossy(seq_digest.as_ref())
             )
         })?;
-        Ok(self.seq_record(row))
+        self.seq_record(row)
     }
 
     /// Clear sequence data from the store to free memory.
@@ -2560,15 +2528,18 @@ impl ReadonlyRefgetStore {
     ///
     /// The returned record carries THIS collection's name and description for
     /// the sequence, not the first-imported label of a sequence shared across
-    /// collections. Bytes (and `fai`, if the member lacks it) come from the
-    /// sequence row; the bytes are an `Arc` bump, not a copy.
+    /// collections. The letters, if the sequence is loaded, and `fai`, if the
+    /// member lacks it, come from the sequence row.
+    ///
+    /// Unless the store is in Raw mode, this unpacks the whole sequence. Use
+    /// [`Self::member_by_name`] for metadata.
     pub fn get_sequence_by_name<K: AsRef<[u8]>>(
         &self,
         collection_digest: K,
         sequence_name: &str,
     ) -> Result<SequenceRecord> {
         let m = self.member_by_name(collection_digest, sequence_name)?;
-        Ok(self.member_record(m))
+        self.member_record(m)
     }
 
     /// The member of a loaded collection named `sequence_name`.
@@ -2655,7 +2626,7 @@ impl ReadonlyRefgetStore {
     pub fn load_sequence(&mut self, digest: &str) -> Result<()> {
         let row = self
             .seq_row(digest)
-            .ok_or_else(|| anyhow!("Sequence not found in store"))?;
+            .ok_or_else(|| anyhow!("Sequence not found: {}", digest))?;
         self.ensure_sequence_loaded(row)
     }
 
@@ -2964,22 +2935,24 @@ impl ReadonlyRefgetStore {
         }
     }
 
-    /// Iterate over all collections with their sequences loaded.
-    pub fn iter_collections(&self) -> impl Iterator<Item = crate::digest::SequenceCollection> + '_ {
+    /// Iterate over every collection whose member list is loaded, each as
+    /// [`Self::get_collection`] returns it.
+    pub fn iter_collections(
+        &self,
+    ) -> impl Iterator<Item = Result<crate::digest::SequenceCollection>> + '_ {
         let mut digests: Vec<String> = self
             .catalog
             .coll_rows()
+            .filter(|&c| self.catalog.is_loaded(c))
             .map(|c| self.catalog.coll_meta(c).digest.clone())
             .collect();
         digests.sort();
 
-        digests.into_iter().filter_map(move |digest| {
-            self.get_collection(&digest).ok()
-        })
+        digests.into_iter().map(move |digest| self.get_collection(&digest))
     }
 
-    /// Iterate over all sequences with their data loaded.
-    pub fn iter_sequences(&self) -> impl Iterator<Item = SequenceRecord> + '_ {
+    /// Iterate over all sequences, each as [`Self::get_sequence`] returns it.
+    pub fn iter_sequences(&self) -> impl Iterator<Item = Result<SequenceRecord>> + '_ {
         let mut rows: Vec<SeqRow> = self.catalog.seq_rows().collect();
         rows.sort_by_key(|&r| self.catalog.seq(r).sha512t24u());
         rows.into_iter().map(move |r| self.seq_record(r))
@@ -4361,29 +4334,24 @@ impl ReadonlyRefgetStore {
         fs::create_dir_all(&collections_dir)?;
 
         for row in self.catalog.seq_rows() {
-            let record = self.seq_record(row);
-            match &record {
-                SequenceRecord::Full { metadata, .. } => {
-                    let rel_path = Self::expand_template(&metadata.sha512t24u, template);
-                    let full_path = root_path.join(&rel_path);
-                    record.to_file(full_path)?;
+            // The new store has this store's mode, so bytes are copied as stored.
+            let bytes = match self.loaded_arc(row) {
+                Some(bytes) => bytes,
+                // A PACKED source has no resident bytes; export each sequence
+                // as a STANDALONE `.seq` by reading its whole span from the
+                // pack. This is also the practical "convert a packed store"
+                // escape hatch.
+                None if self.layout == Layout::Packed && self.local_path.is_some() => {
+                    self.read_stored_bytes(row, false)?
                 }
-                SequenceRecord::Stub(metadata) => {
-                    // A PACKED source has no resident bytes; export each sequence
-                    // as a STANDALONE `.seq` by reading its whole span from the
-                    // pack. This is also the practical "convert a packed store"
-                    // escape hatch.
-                    if self.layout == Layout::Packed && self.local_path.is_some() {
-                        let bytes = self.read_stored_bytes(row, false)?;
-                        let rel_path = Self::expand_template(&metadata.sha512t24u, template);
-                        let full_path = root_path.join(&rel_path);
-                        if let Some(parent) = full_path.parent() {
-                            fs::create_dir_all(parent)?;
-                        }
-                        super::atomic::publish_bytes_nosync(&full_path, &bytes)?;
-                    }
-                }
+                None => continue,
+            };
+            let full_path =
+                root_path.join(Self::expand_template(&self.catalog.seq(row).sha512t24u(), template));
+            if let Some(parent) = full_path.parent() {
+                fs::create_dir_all(parent)?;
             }
+            super::atomic::publish_bytes_nosync(&full_path, &bytes)?;
         }
 
         for c in self.catalog.coll_rows() {
@@ -4621,7 +4589,7 @@ mod open_remote_range_tests {
 #[cfg(all(test, feature = "http"))]
 mod remote_partial_read_tests {
     use super::*;
-    use crate::digest::digest_sequence;
+    use crate::digest::{digest_sequence, encode_sequence};
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
     use std::sync::{

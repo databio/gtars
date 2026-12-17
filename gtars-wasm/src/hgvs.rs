@@ -221,8 +221,7 @@ mod tests {
     use serde::Deserialize;
     use wasm_bindgen_test::*;
 
-    // Forward-strand synthetic contig; "chr"-prefixed so the bridge treats the
-    // name as an accession rather than a gene symbol.
+    // Forward-strand synthetic contig.
     const CHR_F_NAME: &str = "chrF";
     const CHR_F_BASES: &str = "ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT";
 

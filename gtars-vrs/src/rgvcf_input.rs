@@ -32,6 +32,7 @@ use crate::digest::DigestWriter;
 use crate::models::VrsVersion;
 use crate::normalize::{normalize_ref, ref_view_for, RefSeq, RefView};
 use crate::vcf::build_name_to_digest;
+use crate::vcf_core::is_real_alt;
 
 /// Emitted per VRS ID. Matches `crate::vcf::VrsResult` field-for-field
 /// except the enclosing type name (so downstream sinks are swappable).
@@ -201,7 +202,7 @@ where
                                 }
                             }
                             RgvcfRecord::Complex { pos, ref_, alt } => {
-                                if matches!(alt, [b'<', ..] | b"*" | b".") {
+                                if !std::str::from_utf8(alt).is_ok_and(is_real_alt) {
                                     continue;
                                 }
                                 let norm = match normalize_ref(&w.view, pos - 1, ref_, alt) {

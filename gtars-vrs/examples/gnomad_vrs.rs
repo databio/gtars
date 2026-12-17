@@ -42,13 +42,14 @@ fn main() {
     eprintln!("\nProcessing VCF: {}", vcf_path);
     println!("chrom\tpos\tref\talt\tvrs_id");
     let t1 = Instant::now();
-    let count = compute_vrs_ids_streaming(&mut store, collection_digest, vcf_path, VrsVersion::V2_0, |r| {
+    let count = compute_vrs_ids_streaming(&mut store, collection_digest, vcf_path, VrsVersion::V2_0, false, |r| {
         println!(
             "{}\t{}\t{}\t{}\t{}",
             r.chrom, r.pos, r.ref_allele, r.alt_allele, r.vrs_id
         );
     })
-    .expect("Failed to compute VRS IDs");
+    .expect("Failed to compute VRS IDs")
+    .results;
     let vrs_time = t1.elapsed();
 
     eprintln!(

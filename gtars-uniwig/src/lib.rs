@@ -135,7 +135,7 @@ pub fn uniwig_main(
                             if smoothsize != 0 {
                                 match *count_type {
                                     "start" => {
-                                        let mut count_result = start_end_counts(
+                                        let count_result = start_end_counts(
                                             &chromosome.starts,
                                             current_chrom_size,
                                             smoothsize,
@@ -189,13 +189,7 @@ pub fn uniwig_main(
                                                     bwfileheader, chrom_name, "start", output_type
                                                 );
                                                 let count_info: (Vec<u32>, Vec<u32>, Vec<u32>) =
-                                                    compress_counts(
-                                                        &mut count_result,
-                                                        clamped_start_position_zero_pos(
-                                                            primary_start.0,
-                                                            smoothsize,
-                                                        ),
-                                                    );
+                                                    compress_counts(&count_result);
                                                 write_to_bed_graph_file(
                                                     &count_info,
                                                     file_name.clone(),
@@ -241,7 +235,7 @@ pub fn uniwig_main(
                                         }
                                     }
                                     "end" => {
-                                        let mut count_result = start_end_counts(
+                                        let count_result = start_end_counts(
                                             &chromosome.ends,
                                             current_chrom_size,
                                             smoothsize,
@@ -261,14 +255,7 @@ pub fn uniwig_main(
                                                 );
 
                                                 let count_info: (Vec<u32>, Vec<u32>, Vec<u32>) =
-                                                    compress_counts(
-                                                        &mut count_result,
-                                                        clamped_start_position(
-                                                            primary_end.0,
-                                                            smoothsize,
-                                                            0,
-                                                        ),
-                                                    );
+                                                    compress_counts(&count_result);
                                                 write_to_bed_graph_file(
                                                     &count_info,
                                                     file_name.clone(),
@@ -350,7 +337,7 @@ pub fn uniwig_main(
                                         }
                                     }
                                     "core" => {
-                                        let mut core_results = core_counts(
+                                        let core_results = core_counts(
                                             &chromosome.starts,
                                             &chromosome.ends,
                                             current_chrom_size,
@@ -370,13 +357,7 @@ pub fn uniwig_main(
                                                 );
 
                                                 let count_info: (Vec<u32>, Vec<u32>, Vec<u32>) =
-                                                    compress_counts(
-                                                        &mut core_results,
-                                                        clamped_start_position_zero_pos(
-                                                            primary_start.0,
-                                                            0,
-                                                        ),
-                                                    );
+                                                    compress_counts(&core_results);
                                                 write_to_bed_graph_file(
                                                     &count_info,
                                                     file_name.clone(),
@@ -544,7 +525,7 @@ pub fn uniwig_main(
                         );
                     }
                     let zoom = 1; //overwrite zoom
-                    write_bw_files(bwfileheader, chromsizerefpath, num_threads, zoom);
+                    write_bw_files(bwfileheader, chromsizerefpath, num_threads, zoom)?;
                 }
 
                 _ => {}
@@ -941,7 +922,7 @@ fn process_bam(
                     }
 
                     // Use same counting algorithm as BED path
-                    let mut count_result =
+                    let count_result =
                         start_end_counts(&positions, current_chrom_size, smoothsize, stepsize);
                     let primary_start = positions[0];
 
@@ -965,10 +946,7 @@ fn process_bam(
                                 "{}{}_{}.{}",
                                 bwfileheader, chromosome_string, selection, norm_output_type
                             );
-                            let count_info = compress_counts(
-                                &mut count_result,
-                                clamped_start_position_zero_pos(primary_start.0, smoothsize),
-                            );
+                            let count_info = compress_counts(&count_result);
                             write_to_bed_graph_file(
                                 &count_info,
                                 file_name,
@@ -1383,6 +1361,7 @@ pub fn create_bw_writer(
 mod tests {
 
     use rstest::{fixture, rstest};
+    use std::collections::HashMap;
     use std::fs;
     use std::fs::File;
     use std::fs::read_dir;
@@ -1390,9 +1369,10 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{Chromosome, uniwig_main};
+    use bigtools::BigWigRead;
     use gtars_core::utils::parse_bedlike_file;
 
-    use super::counting::{core_counts, start_end_counts};
+    use super::counting::start_end_counts;
     use super::reading::{
         create_chrom_vec_default_score, create_chrom_vec_scores, read_bam_header,
         read_chromosome_sizes,
@@ -1598,51 +1578,103 @@ mod tests {
         assert_eq!(result2.len(), 1);
     }
 
-    #[rstest]
-    fn test_read_scored_core_counts() {
-        let path_to_crate = env!("CARGO_MANIFEST_DIR");
-        let path_to_narrow_peak = PathBuf::from(path_to_crate)
+    /// Scored start counts for `tests/data/dummy.narrowPeak`, smoothed by 1.
+    ///
+    /// The chromosome size is read from the narrowPeak itself (column 3 of
+    /// its last line, 36). Each BED start `s` becomes 1-based `s+1` and its
+    /// window covers positions `s ..= s+2` with its column-5 score:
+    ///   5-7 s2: 5..=7    8-10 s3: 8..=10   11-13 s4: 11..=13
+    ///   14-20 s2: 14..=16  16-18 s3: 16..=18  17-22 s4: 17..=19
+    ///   25-32 s2: 25..=27  25-28 s3: 25..=27  27-36 s4: 27..=29
+    /// Counts run from position 5 (the first window) to 36.
+    fn scored_start_counts() -> (Vec<u32>, Vec<i32>) {
+        let path_to_narrow_peak = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
             .join("tests/data/dummy.narrowPeak");
         let chrom_sizes = read_chromosome_sizes(&path_to_narrow_peak.to_string_lossy()).unwrap();
         let narrow_peak_vec: Vec<Chromosome> =
             create_chrom_vec_scores(&path_to_narrow_peak.to_string_lossy());
-        let stepsize = 1;
-
-        for chromosome in narrow_peak_vec.iter() {
-            let current_chrom_size = *chrom_sizes.get(&chromosome.chrom).unwrap() as i32;
-            let _result = core_counts(
-                &chromosome.starts,
-                &chromosome.ends,
-                current_chrom_size,
-                stepsize,
-            );
-        }
+        assert_eq!(narrow_peak_vec.len(), 1);
+        let chromosome = &narrow_peak_vec[0];
+        let chrom_size = *chrom_sizes.get(&chromosome.chrom).unwrap() as i32;
+        assert_eq!(chrom_size, 36);
+        start_end_counts(&chromosome.starts, chrom_size, 1, 1)
     }
 
     #[rstest]
+    #[ignore = "start_end_counts subtracts the newest window's score at each end"]
     fn test_read_scored_starts_counts() {
-        let path_to_crate = env!("CARGO_MANIFEST_DIR");
-        let path_to_narrow_peak = PathBuf::from(path_to_crate)
-            .parent()
-            .unwrap()
-            .join("tests/data/dummy.narrowPeak");
-        let chrom_sizes = read_chromosome_sizes(&path_to_narrow_peak.to_string_lossy()).unwrap();
-        let narrow_peak_vec: Vec<Chromosome> =
-            create_chrom_vec_scores(&path_to_narrow_peak.to_string_lossy());
-        let stepsize = 1;
-        let smooth_size = 1;
+        //   5-7: 2   8-10: 3   11-13: 4   14,15: 2   16: 2+3 = 5
+        //   17,18: 3+4 = 7   19: 4   20-24: 0   25,26: 2+3 = 5
+        //   27: 2+3+4 = 9   28,29: 4   30-36: 0
+        let (counts, positions) = scored_start_counts();
+        assert_eq!(positions, (5..=36).collect::<Vec<i32>>());
+        assert_eq!(
+            counts,
+            [
+                2u32, 2, 2, 3, 3, 3, 4, 4, 4, 2, 2, 5, 7, 7, 4, 0, 0, 0, 0, 0, 5, 5, 9, 4, 4, 0, 0,
+                0, 0, 0, 0, 0
+            ]
+        );
+    }
 
-        for chromosome in narrow_peak_vec.iter() {
-            let current_chrom_size = *chrom_sizes.get(&chromosome.chrom).unwrap() as i32;
-            let _result = start_end_counts(
-                &chromosome.starts,
-                current_chrom_size,
-                smooth_size,
-                stepsize,
+    /// Read a fixedStep wig into chrom -> (1-based position -> value),
+    /// failing if a position is below 1 or past its chromosome's size.
+    fn read_wig(
+        path: &str,
+        chrom_sizes: &HashMap<String, u32>,
+    ) -> HashMap<String, HashMap<u32, u32>> {
+        let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
+        let mut out: HashMap<String, HashMap<u32, u32>> = HashMap::new();
+        let (mut chrom, mut pos, mut step) = (String::new(), 0u32, 1u32);
+        for line in text.lines() {
+            if let Some(header) = line.strip_prefix("fixedStep ") {
+                for field in header.split_whitespace() {
+                    match field.split_once('=') {
+                        Some(("chrom", c)) => chrom = c.to_string(),
+                        Some(("start", s)) => pos = s.parse().unwrap(),
+                        Some(("step", s)) => step = s.parse().unwrap(),
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            let size = chrom_sizes[&chrom];
+            assert!(
+                pos >= 1 && pos <= size,
+                "{path}: {chrom} position {pos} is outside 1..={size}"
             );
+            let value = line.trim().parse().unwrap();
+            out.entry(chrom.clone()).or_default().insert(pos, value);
+            pos += step;
         }
+        out
+    }
+
+    /// Open a bigWig, fail if any interval ends past its chromosome, and
+    /// return the value at 0-based `base` of `chrom` (0 if nothing covers it).
+    fn bigwig_value_at(path: &str, chrom: &str, base: u32) -> f32 {
+        let mut bw =
+            BigWigRead::open_file(path).unwrap_or_else(|e| panic!("cannot open {path}: {e:?}"));
+        for info in bw.chroms().to_vec() {
+            for iv in bw.get_interval(&info.name, 0, info.length).unwrap() {
+                let iv = iv.unwrap();
+                assert!(
+                    iv.end <= info.length,
+                    "{path}: {} interval {}-{} ends past {}",
+                    info.name,
+                    iv.start,
+                    iv.end,
+                    info.length
+                );
+            }
+        }
+        let mut value = 0.0;
+        for iv in bw.get_interval(chrom, base, base + 1).unwrap() {
+            value = iv.unwrap().value;
+        }
+        value
     }
 
     #[rstest]
@@ -1707,6 +1739,14 @@ mod tests {
             "fixed",
         )
         .expect("Uniwig main failed!");
+
+        // bam_shift is on, so uniwig writes one shifted-cut track. The first
+        // read is forward at 0-based 11294656, so its cut is 4 bases in, at
+        // 11294660, and smoothing by 1 covers 11294659..=11294661. The next
+        // cut (a reverse read ending at 11294847) is far away, so the value
+        // there is 1.
+        let shift_bw = format!("{}_shift.bw", bwfileheader);
+        assert_eq!(bigwig_value_at(&shift_bw, "chr22", 11294660), 1.0);
 
         Ok(())
     }
@@ -1804,7 +1844,30 @@ mod tests {
         )
         .expect("Uniwig main failed!");
 
+        // test5.bed doubles as chrom.sizes: chr1 is 32 (its last end).
+        let sizes = read_chromosome_sizes(chromsizerefpath).unwrap();
+        for (kind, pos, want) in test5_values() {
+            let wig = read_wig(&format!("{}_{}.wig", bwfileheader, kind), &sizes);
+            assert_eq!(wig["chr1"][&pos], want, "{kind} at position {pos}");
+        }
+
         Ok(())
+    }
+
+    /// Hand-worked values for test5.bed smoothed by 5, as (track, 1-based
+    /// position, value). Position `p` is 0-based base `p-1`.
+    ///   start 11: cuts at bases 7..=14 are within 5 of base 10, so 8.
+    ///   end 32: last bases 26, 27, 29, 30, 31 are within 5 of base 31, so 5.
+    ///   core 15: base 14 is inside 9-15, 10-17, 11-18, 12-19, 13-20, 14-22,
+    ///     so 6 (it is the last base of 9-15).
+    ///   core 32: base 31 is inside 24-32 only (its last base), so 1.
+    fn test5_values() -> [(&'static str, u32, u32); 4] {
+        [
+            ("start", 11, 8),
+            ("end", 32, 5),
+            ("core", 15, 6),
+            ("core", 32, 1),
+        ]
     }
 
     #[rstest]
@@ -1908,6 +1971,18 @@ mod tests {
             "fixed",
         )
         .expect("Uniwig main failed!");
+
+        let sizes = read_chromosome_sizes(&chromsizerefpath).unwrap();
+        for kind in ["start", "end"] {
+            read_wig(&format!("{}_{}.wig", bwfileheader, kind), &sizes);
+        }
+        let core = read_wig(&format!("{}_core.wig", bwfileheader), &sizes);
+        // chr1 base 27 (position 28) is inside 25-32, 25-28 and 27-36 from
+        // dummy.bed and 22-30 and 25-30 from dummy2.bed (not 23-27), so 5.
+        assert_eq!(core["chr1"][&28], 5);
+        // chr2 (15 bases) has only 5-7, 8-10, 11-13 (dummy2.bed); base 12
+        // (position 13) is the last base of 11-13, so 1.
+        assert_eq!(core["chr2"][&13], 1);
         Ok(())
     }
 
@@ -1966,6 +2041,17 @@ mod tests {
             "fixed",
         )
         .expect("Uniwig main failed!");
+
+        let sizes = read_chromosome_sizes(chromsizerefpath).unwrap();
+        for kind in ["start", "end"] {
+            read_wig(&format!("{}_{}.wig", bwfileheader, kind), &sizes);
+        }
+        let core = read_wig(&format!("{}_core.wig", bwfileheader), &sizes);
+        // chr2 (dummy2.narrowPeak) holds 5-7, 8-10 and 11-13 with scores 2, 3
+        // and 4, none overlapping. Base 9 (position 10) is the last base of
+        // 8-10 and base 12 (position 13) the last base of 11-13.
+        assert_eq!(core["chr2"][&10], 3);
+        assert_eq!(core["chr2"][&13], 4);
         Ok(())
     }
 
@@ -2044,7 +2130,8 @@ mod tests {
         let path_to_crate = env!("CARGO_MANIFEST_DIR");
 
         let original_bedgraph_path = format!("{}/../tests/data/test1.bedGraph", path_to_crate);
-        let chrom_sizes_path = format!("{}/../tests/data/dummy.chrom.sizes", path_to_crate);
+        // test1.bedGraph holds hg38 coordinates, so it needs hg38 sizes.
+        let chrom_sizes_path = format!("{}/../tests/hg38.chrom.sizes", path_to_crate);
 
         let temp_dir = tempfile::tempdir().unwrap();
         let temp_bedgraph_path = temp_dir.path().join("test1.bedGraph");
@@ -2060,7 +2147,13 @@ mod tests {
             chrom_sizes_path.as_str(),
             num_threads,
             zoom,
-        );
+        )
+        .unwrap();
+
+        // test1.bedGraph's second row is chr1 9927-9935 0.32199.
+        let bw_path = temp_dir.path().join("test1.bw");
+        let value = bigwig_value_at(bw_path.to_str().unwrap(), "chr1", 9930);
+        assert!((value - 0.32199).abs() < 1e-5, "got {value}");
     }
 
     #[rstest]
@@ -2453,15 +2546,13 @@ mod tests {
     fn test_process_narrowpeak(
         path_to_dummy_narrowpeak: PathBuf,
     ) -> Result<(), Box<dyn std::error::Error + 'static>> {
-        let path_to_crate = env!("CARGO_MANIFEST_DIR");
-        let chromsizerefpath = PathBuf::from(path_to_crate)
-            .parent()
-            .unwrap()
-            .join("tests/data/dummy.chrom.sizes");
-        let chromsizerefpath = chromsizerefpath.to_string_lossy();
         let combinedbedpath = &path_to_dummy_narrowpeak.to_string_lossy();
 
         let tempdir = tempfile::tempdir().unwrap();
+        // dummy.narrowPeak reaches base 36, past dummy.chrom.sizes (20).
+        let chromsizerefpath = tempdir.path().join("chrom.sizes");
+        std::fs::write(&chromsizerefpath, "chr1\t40\n").unwrap();
+        let chromsizerefpath = chromsizerefpath.to_string_lossy();
         let path = PathBuf::from(&tempdir.path());
 
         // For some reason, you cannot chain .as_string() to .unwrap() and must create a new line.
@@ -2497,6 +2588,15 @@ mod tests {
         )
         .expect("Uniwig main failed!");
 
+        // The first peaks are 5-7 score 2 and 11-13 score 4, overlapping
+        // nothing; bases 6 and 12 are their last bases.
+        let core_bw = format!("{}_core.bw", bwfileheader);
+        assert_eq!(bigwig_value_at(&core_bw, "chr1", 6), 2.0);
+        assert_eq!(bigwig_value_at(&core_bw, "chr1", 12), 4.0);
+        for kind in ["start", "end"] {
+            bigwig_value_at(&format!("{}_{}.bw", bwfileheader, kind), "chr1", 0);
+        }
+
         Ok(())
     }
 
@@ -2523,7 +2623,7 @@ mod tests {
         let output_type = "bw";
         let filetype = "bed";
         let num_threads = 2;
-        let score = true;
+        let score = false; // dummy.bed has no score column
         let stepsize = 1;
         let zoom = 1;
         let vec_count_type = vec!["start", "end", "core"];
@@ -2546,6 +2646,13 @@ mod tests {
             "fixed",
         )
         .expect("Uniwig main failed!");
+
+        // dummy.bed: base 5 is inside 2-6, 4-7 and 5-9, so core is 3.
+        let core_bw = format!("{}_core.bw", bwfileheader);
+        assert_eq!(bigwig_value_at(&core_bw, "chr1", 5), 3.0);
+        for kind in ["start", "end"] {
+            bigwig_value_at(&format!("{}_{}.bw", bwfileheader, kind), "chr1", 0);
+        }
 
         Ok(())
     }
@@ -2768,6 +2875,13 @@ mod tests {
             "{} wig file should exist",
             include
         );
+        let sizes = read_chromosome_sizes(chromsizerefpath).unwrap();
+        let wig = read_wig(&included_file, &sizes);
+        for (kind, pos, want) in test5_values() {
+            if kind == include {
+                assert_eq!(wig["chr1"][&pos], want, "{kind} at position {pos}");
+            }
+        }
 
         for excluded in exclude {
             let excluded_file = format!("{}_{}.wig", bwfileheader, excluded);

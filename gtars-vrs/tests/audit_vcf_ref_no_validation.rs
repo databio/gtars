@@ -44,7 +44,7 @@ fn build_readonly_store() -> (
     .unwrap();
 
     let mut store = RefgetStore::in_memory();
-    store.disable_encoding();
+    store.disable_encoding().unwrap();
     store
         .add_sequence_collection_from_fasta(&fasta_path, FastaImportOptions::new())
         .unwrap();
@@ -53,7 +53,7 @@ fn build_readonly_store() -> (
     let collection_digest = store
         .iter_collections()
         .next()
-        .map(|c| c.metadata.digest.clone())
+        .map(|c| c.unwrap().metadata.digest.clone())
         .expect("collection");
     let coll = store.get_collection(&collection_digest).unwrap();
     let mut name_to_digest = HashMap::new();
@@ -82,6 +82,7 @@ fn run_one_record(
         n2d,
         Cursor::new(vcf.into_bytes()),
         VrsVersion::V2_0,
+        false,
         |r| out.push(r),
     )?;
     Ok(out)

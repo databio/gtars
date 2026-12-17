@@ -6,17 +6,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### RefgetStore (`gtars-refget`)
-- Add `cache_sequences(digests, jobs)` to download sequences from a remote store into the local cache in parallel without loading them into memory; works with standalone and packed remotes
-- Publish cached files fetched from a remote by rename, so another process never reads a partial file
-- HGVS lookups and `.reftx` reads fetch only the bases and record they need, not the whole chromosome or file
-- Remote reads reuse one HTTP connection pool instead of opening a new connection per request
-
-### VRS (`gtars-vrs`)
-- Breaking: fix the VRS IDs of deletions, repeat insertions, and reference alleles, which did not match vrs-python or gnomAD. Their state is now a `ReferenceLengthExpression`, as VRS 2.x requires (#282). Recompute any stored IDs for these alleles; IDs of substitutions and other insertions are unchanged.
-- Breaking: support VRS 1.0 to 1.3 and 2.1 as well as 2.0, which stays the default. Every function that computes IDs takes a `VrsVersion`, and so does `DigestWriter::new`. VRS 1.0 and 1.1 give the same IDs, as do 1.2 and 1.3; 2.0 and 2.1 differ only for some insertions into repeats.
-- Breaking: `NormalizedAllele` has a new `repeat_unit` field, and normalizing a reference allele keeps its input location. Use the new `DigestWriter::normalized_allele_identifier` to get the ID of a normalized allele.
-
 ### rgvcf (`gtars-rgvcf`, new)
 - Add a reader and a VCF encoder for rgvcf, a compact binary format for the positions and alleles of a VCF, tied to a refget sequence collection. `gtars-rgvcf/SPEC.md` describes format version 2.
 - Format version 2 (breaking): records are in compressed pages with an index, so a region can be read without reading its whole chromosome, and damage is an error. Every allele pair is kept as the VCF wrote it, and a digest names the set of sites. Version 1 files are refused; encode their VCF again.
@@ -24,11 +13,83 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `encode_vcf` takes `EncodeOptions` with the zstd level and the number of threads. It matches `MT` with `chrM` when both are the same sequence (UCSC's hg19 `chrM` is not), and `EncodeStats` names the chromosomes that are not in the collection.
 - Add the features `mmap` and `encode`, both on by default
 
+### RefgetStore (`gtars-refget`)
+- Fix sequences of one or two letters that read back wrong (#285). gtars used to work out from the number of bytes whether a sequence was packed, which fails when the packed form is as long as the letters: one-letter DNA and one- or two-letter protein. No published store is known to hold wrong bytes, because the FASTA import never guessed
+- Breaking: a `SequenceRecord` always holds the plain letters of its sequence, whatever the mode of the store it came from. `get_sequence`, `get_sequence_by_name`, `get_collection`, `iter_sequences` and `iter_collections` unpack loaded sequences, so use `sequence_view`, `member_by_name`, `collection_members` or `is_sequence_loaded` when you need only metadata. `loaded_bytes` still returns the stored form
+- Breaking: `add_sequence_record` takes plain letters only, and refuses a record whose data is not one byte per letter. Use the new `add_encoded_sequence` to add bytes that are already packed
+- Copying records between stores of different modes now works. Adding a record from an Encoded or Zstd store to another store used to save packed or compressed bytes as letters
+- Breaking: `iter_sequences` and `iter_collections` yield a `Result`. Stored bytes that cannot be unpacked are now an error, not wrong letters or a missing sequence
+- Breaking: `set_encoding_mode`, `enable_encoding` and `disable_encoding` refuse to change the mode of any store on disk that holds sequences, and `disable_encoding` returns a `Result`. The switch used to leave the files in the old mode, so every sequence read back wrong. Choose the mode when you create the store
+
+### VRS (`gtars-vrs`)
+- Computing VRS IDs from a Zstd store is now an error that names the cause; it used to read the compressed bytes as bases. A one-base sequence in a Raw store now gives the right ID
+
+### CLI (`gtars-cli`)
+- `gtars refget build` on an existing store stops with an error if `--raw` does not match the store's mode. It used to damage a standalone store
+- `gtars refget verify` no longer says to repair a damaged store with `gtars refget build --force`, which never rewrote damaged sequences. It says to build a new store
+- Add `gtars rgvcf encode` and `gtars rgvcf info`
+
+### Python bindings (`gtars` PyPI package)
+- `set_encoding_mode`, `enable_encoding` and `disable_encoding` raise `ValueError` for a store on disk that holds sequences
+- `SequenceRecord.sequence` is now always the letters of the sequence, never packed bytes
+- Breaking: `get_sequence` and `get_sequence_by_name` raise `OSError`, not `KeyError`, when the store has the sequence but cannot read its bytes, and `get_sequence_by_alias` raises it instead of returning `None`
+- Add `gtars.rgvcf.encode_vcf`
+
+### R bindings (R `gtars`)
+- `enable_encoding` and `disable_encoding` raise an error for a store on disk that holds sequences
+- `get_sequence` and `get_sequence_by_name` raise an error, instead of returning `NULL`, when the store has the sequence but cannot read its bytes
+
+### Compressed input
+- `gtars uniwig --streaming` and the WASM streaming BED parser now read all of a bgzip file. Before, they stopped after the first block (about 65 kB of text) and still reported success, so recompute any track made from a bgzip file with `--streaming`. `load_mane_summary` had the same fault and missed MANE flags. Plain text and ordinary gzip files were not affected
+- `AutoDecompressWriter` and `ingest_cdot` (`gtars-refget`) now read bgzip files, which they used to refuse with an error
+
+### BED files (`gtars-core`)
+- A mistake in the first line of a BED file, such as `chr1 1O0 200`, is now an error, as it is on any other line. Before, the line was taken for a column header and the region was dropped. A first line without `#` counts as a header only if neither its start nor its end column is a number
+
+### IGD (`gtars-igd`)
+- Building an IGD now stops with an error that names the file if a BED file or file list cannot be opened or read to the end, such as a gzip file that was cut short. Before, a file that could not be opened was left out silently, and a read error made `gtars igd create` run forever
+
+### Transcripts (`gtars-refget`)
+- A gene symbol now resolves to the exact MANE Select transcript. Before, every version of a transcript counted as MANE Select, and so did MANE Plus Clinical transcripts, so a name such as `KRAS:c.35G>A` could use another transcript and give a wrong position or VRS ID. Rebuild `.reftx` files made with `load_mane_summary`. HGVS names that give a transcript accession were not affected
+- A gene whose exact MANE Select version is not in the transcript file is now reported as having no MANE Select transcript, instead of using another version
+
+### VRS input checks (`gtars-vrs`, `gtars` PyPI package, `gtars-wasm`)
+Wrong input now raises an error, where it used to give a wrong VRS ID or drop a variant without a word.
+- Breaking: `vrs_id`, `vrs_digest` and `location_digest` raise `ValueError` unless `seq_digest` is `SQ.` followed by 32 base64url characters. Before, a digest without `SQ.` gave a wrong ID
+- Letter case no longer changes an ID. A lowercase REF or ALT, or a soft-masked sequence passed to `normalize_allele`, used to give a wrong ID for most variants. The rows of a VCF keep the case of the file. HGVS names with lowercase bases now work too
+- A VCF breakend such as `T]chr2:5]`, or any other ALT with a character that is not an IUPAC DNA letter, gets no ID, as `<DEL>` already got none
+- Breaking: `normalize_allele`, `vrs_id` and `vrs_digest` raise `ValueError` for an allele that is not a sequence, such as `<DEL>`, `.` or a breakend. `vrs_id`, `vrs_digest` and `location_digest` also raise it when `start` is after `end`
+- Breaking: a VCF line gtars cannot use now stops `compute_vrs_ids`, `compute_vrs_ids_parallel` and (WASM) `vcf_to_vrs_ids` with an error that names the line and the reason. Before, a chromosome name the genome does not have (`1` against `chr1`) and a line that could not be parsed were dropped without a word. Only a REF that does not match the genome was an error, and `compute_vrs_ids` left out the reason
+- Add `skip_bad_lines` (default false) to those three functions. It leaves such lines out and gives one warning with the number skipped for each reason
+- Breaking (Rust): the functions that read a VCF take a `skip_bad_lines` flag and return a `VcfSummary`, or the collected rows with a `SkippedLines`. `parse_vcf_record` returns an error for a line that is not a record
+- The name in an HGVS variant is now looked up: for `g.`, as a chromosome of the genome; for `c.` and `n.`, as a transcript and then as a gene symbol. Before, gtars guessed the kind of name from its spelling, so a chromosome called `1`, a transcript such as `LRG_199t1`, or a gene such as zebrafish `chrna1` could not be used. A name that is neither a transcript nor a gene now gives an error that says so
+- Breaking (Rust): that error is the new `BridgeError::UnknownTranscript`, in place of `ProviderError::NoManeTranscript`. A `TranscriptProvider` must return `TranscriptNotFound` from `get_chrom_accession` for a name it does not know
+- `compute_vrs_ids_parallel` now reports a bgzip VCF that is cut off in the first 18 bytes of a block. Before, it took the cut for the end of the file and lost the variants after it without a word
+- Say in the `compute_vrs_ids` docs that `pos` is 0-based: the VCF's POS minus 1
+
+## [0.12.1] -- 2026-12-16
+
+Component versions: `gtars-refget` 0.12.1, `gtars` Python package 0.12.1, `gtars-wasm` 0.10.1, `gtars-cli` 0.11.1, `gtars-uniwig` 0.10.1, `gtars-vrs` 0.7.4.
+
+This release fixes wrong VRS IDs and wrong uniwig coordinates. Fixing the IDs changed some `gtars-vrs` and Python function signatures, marked "Breaking" below.
+
+### RefgetStore (`gtars-refget`)
+- Add `cache_sequences(digests, jobs)` to download sequences from a remote store into the local cache in parallel without loading them into memory; works with standalone and packed remotes
+- Publish cached files fetched from a remote by rename, so another process never reads a partial file
+- HGVS lookups and `.reftx` reads fetch only the bases and record they need, not the whole chromosome or file
+- Remote reads reuse one HTTP connection pool instead of opening a new connection per request
+- Read FHR 2.0 metadata, whose `schemaVersion` is a string, and keep nested FHR fields gtars does not know (#275)
+- Comparing two collections now reports `same_order` as undefined when an element is repeated a different number of times in each, even if the lengths are equal
+
+### VRS (`gtars-vrs`)
+- Breaking: fix the VRS IDs of deletions, repeat insertions, and reference alleles, which did not match vrs-python or gnomAD. Their state is now a `ReferenceLengthExpression`, as VRS 2.x requires (#282). Recompute any stored IDs for these alleles; IDs of substitutions and other insertions are unchanged.
+- Breaking: support VRS 1.0 to 1.3 and 2.1 as well as 2.0, which stays the default. Every function that computes IDs takes a `VrsVersion`, and so does `DigestWriter::new`. VRS 1.0 and 1.1 give the same IDs, as do 1.2 and 1.3; 2.0 and 2.1 differ only for some insertions into repeats.
+- Breaking: `NormalizedAllele` has a new `repeat_unit` field, and normalizing a reference allele keeps its input location. Use the new `DigestWriter::normalized_allele_identifier` to get the ID of a normalized allele.
+
 ### Python bindings (`gtars` PyPI package)
 - Add `RefgetStore.cache_sequences` and `ReadonlyRefgetStore.cache_sequences`, returning a `CacheReport`
 - Include the LICENSE file and BSD-2-Clause license metadata in the sdist and wheels
 - Breaking: `vrs_id` and `vrs_digest` require a `repeat_subunit_length` argument; pass the value `normalize_allele` now returns
-- Add `gtars.rgvcf.encode_vcf`
 - Add `vrs_version` (`"1.0"` to `"1.3"`, `"2.0"`, the default, or `"2.1"`) to `compute_vrs_ids`, `compute_vrs_ids_parallel`, and `hgvs_to_vrs_id`. `normalize_allele` takes it too, for 2.x only
 
 ### WASM (`gtars-wasm`)
@@ -36,7 +97,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### CLI (`gtars-cli`)
 - Add `gtars refget cache` to prefetch a remote store's sequences into a local cache directory
-- Add `gtars rgvcf encode` and `gtars rgvcf info`
+
+### Uniwig (`gtars-uniwig`)
+- bedGraph and bigWig output is now in correct 0-based half-open coordinates; earlier builds wrote every row shifted two bases to the left and could run the last row past the chromosome end
+- A failed bigWig conversion now returns an error and removes the partial file, where it used to print a message and exit 0
+- Core tracks from BED and narrowPeak input now include the last base of each interval (`chr1 10 15` covers bases 10 to 14, not 10 to 13), in both the batch and streaming paths; every core track made by an earlier build is one base short per interval
 
 ## [0.12.0] -- 2026-11-20
 

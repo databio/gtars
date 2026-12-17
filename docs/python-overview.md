@@ -22,7 +22,7 @@ The `gtars` Python package exposes several submodules, each wrapping a gtars Rus
 | `gtars.tokenizers` | `gtars-tokenizers` | Genomic region tokenizers for ML | *(see in-package docs)* |
 | `gtars.refget` | `gtars-refget` | GA4GH refget protocol client + local store | [digests](python/digests.md), [refget API](python/refget-api.md), [RefgetStore](python/refget-store.md) |
 | `gtars.reftx` | `gtars-refget` (transcripts) | Transcript store, MANE index, and transcript-to-genome coordinate mapping | *(see in-package docs)* |
-| `gtars.vrs` | `gtars-vrs` | GA4GH VRS allele digests, ids, and normalization; HGVS parsing in `gtars.vrs.hgvs` | *(see in-package docs)* |
+| `gtars.vrs` | `gtars-vrs` | GA4GH VRS allele digests, ids, and normalization; HGVS parsing in `gtars.vrs.hgvs` | [VRS IDs](vrs.md) |
 | `gtars.utils` | `gtars-io` | Read and write `.gtok` token files | *(see in-package docs)* |
 
 ## Quick start

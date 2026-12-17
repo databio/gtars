@@ -15,20 +15,18 @@ use gtars_refget::store::{ReadonlyRefgetStore, RefgetStore};
 
 use crate::digest::DigestWriter;
 use crate::models::VrsVersion;
-use crate::normalize::{RefView, normalize_ref};
+use crate::normalize::RefView;
 // WASM-safe VCF primitives live in `vcf_core` so they compile for the wasm
 // build too; this filesystem-only module reuses them.
 // Re-export the public VCF primitives at `crate::vcf::` so existing callers
 // (examples, downstream crates) keep their import paths after the wasm carve-out.
-pub use crate::vcf_core::{VrsResult, is_real_alt, parse_vcf_record};
-use crate::vcf_core::{compute_vrs_ids_streaming_readonly_from_reader, read_vcf_line, ref_view_for};
-
-/// Record the first error encountered, ignoring subsequent ones.
-fn record_first_err(slot: &mut Option<anyhow::Error>, e: anyhow::Error) {
-    if slot.is_none() {
-        *slot = Some(e);
-    }
-}
+pub use crate::vcf_core::{
+    ParsedRecord, SkippedLines, VcfSummary, VrsResult, is_real_alt, parse_vcf_record,
+};
+use crate::vcf_core::{
+    BadLine, at_line, compute_vrs_ids_streaming_readonly_from_reader, for_each_vcf_line,
+    process_vcf_line, process_vcf_record, read_vcf_line, ref_view_for,
+};
 
 /// Detect a BGZF stream by inspecting the first gzip member's header for the
 /// BGZF `BC` extra subfield. Reads 18 bytes and rewinds to the start. If the
@@ -78,26 +76,21 @@ pub(crate) fn build_name_to_digest(
     store: &mut RefgetStore,
     collection_digest: &str,
 ) -> Result<HashMap<String, String>> {
-    let collection = store
-        .get_collection(collection_digest)
-        .context("Failed to get sequence collection")?;
-
-    let mut name_to_digest: HashMap<String, String> = HashMap::new();
-    for seq_record in &collection.sequences {
-        let meta = seq_record.metadata();
-        name_to_digest.insert(meta.name.clone(), meta.sha512t24u.clone());
+    if !store.is_collection_loaded(collection_digest) {
+        store
+            .load_collection(collection_digest)
+            .context("Failed to get sequence collection")?;
     }
-    Ok(name_to_digest)
+    Ok(store
+        .collection_members(collection_digest)?
+        .map(|m| (m.name().to_string(), m.seq().sha512t24u().to_string()))
+        .collect())
 }
 
 /// Ensure a sequence's bytes are resident (Full) without decoding. For on-disk
 /// stores this loads the encoded `.seq`; for in-memory stores it is a no-op.
 pub(crate) fn ensure_resident(store: &mut RefgetStore, raw_digest: &str) -> Result<()> {
-    let resident = store
-        .get_sequence(raw_digest)
-        .map(|r| r.sequence().is_some())
-        .unwrap_or(false);
-    if !resident {
+    if !store.is_sequence_loaded(raw_digest) {
         store.load_sequence(raw_digest)?;
     }
     Ok(())
@@ -106,71 +99,48 @@ pub(crate) fn ensure_resident(store: &mut RefgetStore, raw_digest: &str) -> Resu
 // ── Streaming APIs (primary) ────────────────────────────────────────────
 
 /// Stream VRS results via callback. Lazily decodes chromosomes, clears cache when done.
-/// Returns the number of results processed.
+/// A line that cannot be used is an error, or is skipped if `skip_bad_lines`.
 pub fn compute_vrs_ids_streaming(
     store: &mut RefgetStore,
     collection_digest: &str,
     vcf_path: &str,
     version: VrsVersion,
+    skip_bad_lines: bool,
     mut on_result: impl FnMut(VrsResult),
-) -> Result<usize> {
+) -> Result<VcfSummary> {
     let name_to_digest = build_name_to_digest(store, collection_digest)?;
     let mut chrom_accessions: HashMap<String, String> = HashMap::new();
     let mut digest_writer = DigestWriter::new(version);
-    let mut line_buf = String::new();
-    let mut count = 0;
-
-    let mut reader = open_vcf(vcf_path)?;
-
-    while read_vcf_line(&mut *reader, &mut line_buf)? {
-        let Some(rec) = parse_vcf_record(&line_buf) else {
-            continue;
-        };
-        let chrom = rec.chrom;
-        let pos = rec.pos;
-        let ref_allele = rec.ref_allele;
-
-        if !chrom_accessions.contains_key(chrom) {
-            if let Some(digest) = name_to_digest.get(chrom) {
-                // Ensure the encoded bytes are resident (no decode); in-memory is a no-op.
-                ensure_resident(store, digest.as_str())?;
-                chrom_accessions.insert(chrom.to_string(), format!("SQ.{}", digest));
-            }
-        }
-
-        let seq_accession = match chrom_accessions.get(chrom) {
-            Some(acc) => acc.clone(),
-            None => continue,
-        };
-
-        let raw_digest = &name_to_digest[chrom];
-        let view = ref_view_for(store, raw_digest.as_str())
-            .context(format!("Chromosome {} not available in store", chrom))?;
-
-        for alt in rec.real_alts() {
-            let norm = normalize_ref(&view, pos, ref_allele.as_bytes(), alt.as_bytes())
-                .context(format!("Failed to normalize variant at {}:{}", chrom, pos + 1))?;
-            let vrs_id = digest_writer
-                .normalized_allele_identifier(&seq_accession, &norm)
-                .context(format!("Normalized allele is not valid UTF-8 at {}:{}", chrom, pos + 1))?;
-
-            on_result(VrsResult {
-                chrom: chrom.to_string(),
-                pos,
-                ref_allele: ref_allele.to_string(),
-                alt_allele: alt.to_string(),
-                vrs_id,
-            });
-            count += 1;
-        }
-    }
-
-    Ok(count)
+    let mut results = 0;
+    let skipped = for_each_vcf_line(open_vcf(vcf_path)?, skip_bad_lines, |line| {
+        process_vcf_line(
+            line,
+            |chrom| {
+                let Some(digest) = name_to_digest.get(chrom) else {
+                    return Ok(None);
+                };
+                if !chrom_accessions.contains_key(chrom) {
+                    // Ensure the encoded bytes are resident (no decode); in-memory is a no-op.
+                    ensure_resident(store, digest.as_str())?;
+                    chrom_accessions.insert(chrom.to_string(), format!("SQ.{}", digest));
+                }
+                let view = ref_view_for(store, digest.as_str())
+                    .with_context(|| format!("Chromosome {} not available in store", chrom))?;
+                Ok(Some((chrom_accessions[chrom].as_str(), view)))
+            },
+            &mut digest_writer,
+            &mut |r| {
+                on_result(r);
+                results += 1;
+            },
+        )
+    })?;
+    Ok(VcfSummary { results, skipped })
 }
 
 /// Stream VRS results via callback using a pre-loaded read-only store, reading
 /// the VCF from a filesystem path (plain/gzip/bgzf). All referenced sequences
-/// must already be decodable from the store. Returns the number of results.
+/// must already be decodable from the store.
 ///
 /// This is a thin filesystem wrapper around the reader-generic core
 /// [`compute_vrs_ids_streaming_readonly_from_reader`]; it opens the path and
@@ -181,20 +151,29 @@ pub fn compute_vrs_ids_streaming_readonly(
     name_to_digest: &HashMap<String, String>,
     vcf_path: &str,
     version: VrsVersion,
+    skip_bad_lines: bool,
     on_result: impl FnMut(VrsResult),
-) -> Result<usize> {
+) -> Result<VcfSummary> {
     let reader = open_vcf(vcf_path)?;
-    compute_vrs_ids_streaming_readonly_from_reader(store, name_to_digest, reader, version, on_result)
+    compute_vrs_ids_streaming_readonly_from_reader(
+        store,
+        name_to_digest,
+        reader,
+        version,
+        skip_bad_lines,
+        on_result,
+    )
 }
 
 // ── Parallel, encoded-on-the-fly API ────────────────────────────────────
 
 /// A unit of work handed to a worker: one VCF record's parsed fields plus the
-/// index of the sequence (digest) it maps to. `alts` is split out by the reader
-/// so workers do no string scanning beyond UTF-8 of the normalized allele.
+/// index of the sequence (digest) it maps to.
 struct WorkItem {
     /// Monotonic index of this record among accepted records (for reordering).
     record_index: u64,
+    /// Line of the file the record is on, for errors.
+    line_number: usize,
     /// Index into the shared `seqs` table identifying the reference sequence.
     seq_index: usize,
     /// 0-based interbase start.
@@ -203,15 +182,16 @@ struct WorkItem {
     chrom: String,
     /// Reference allele bytes.
     ref_allele: String,
-    /// One or more alternate alleles already filtered of symbolic/`*`/`.` entries.
-    alts: Vec<String>,
+    /// The ALT column as written.
+    alts: String,
 }
 
-/// Per-record output: the results for one VCF record, tagged with its index so
-/// the collector can emit records in input order regardless of worker timing.
+/// Per-record output: the results for one VCF record, or the error to stop with,
+/// tagged with its index so the collector can take records in input order
+/// regardless of worker timing.
 struct OrderedOutput {
     record_index: u64,
-    results: Vec<VrsResult>,
+    results: Result<Vec<VrsResult>>,
 }
 
 /// Immutable per-sequence entry shared (by `&`) with every worker. Pairs the
@@ -246,25 +226,24 @@ struct SeqEntry<'a> {
 /// `RefgetStore::load_sequence` for each needed digest, then `into_readonly`).
 /// Workers only read; the `RefView` borrows are kept valid by scoped threads.
 ///
-/// Output is identical to [`compute_vrs_ids_streaming_readonly`] on well-formed
-/// input; on malformed input both paths return Err and the set of results
-/// delivered to the callback before the Err is unspecified.
-/// Returns the number of results emitted.
+/// Output is identical to [`compute_vrs_ids_streaming_readonly`], for every choice
+/// of `skip_bad_lines`.
 pub fn compute_vrs_ids_parallel_encoded(
     store: &ReadonlyRefgetStore,
     name_to_digest: &HashMap<String, String>,
     vcf_path: &str,
     threads: usize,
     version: VrsVersion,
+    skip_bad_lines: bool,
     mut on_result_ordered: impl FnMut(VrsResult),
-) -> Result<usize> {
+) -> Result<VcfSummary> {
     let n_workers = threads.max(1);
 
     // Build the shared per-sequence entries once via the canonical builder,
-    // borrowing the store's bytes. The builder picks decoded vs 2-bit-encoded by
-    // length, so the view is mode-correct without the worker knowing the storage
-    // mode. We index records by sequence position to avoid per-record hashing in
-    // the workers and to give each entry a stable index.
+    // borrowing the store's bytes. The builder asks the store for its mode, so
+    // the worker does not need to know it. We index records by sequence
+    // position to avoid per-record hashing in the workers and to give each
+    // entry a stable index.
     let mut seq_index_of_digest: HashMap<String, usize> = HashMap::new();
     let mut seqs: Vec<SeqEntry> = Vec::new();
     // Map chrom name -> seq_index, lazily filled as the reader sees new chroms.
@@ -276,10 +255,10 @@ pub fn compute_vrs_ids_parallel_encoded(
             let view = ref_view_for(store, digest.as_str()).with_context(|| {
                 format!("sequence {digest} not resident/encoded in readonly store")
             })?;
-            let rec = store
-                .get_sequence(digest.as_str())
-                .with_context(|| format!("get_sequence {digest}"))?;
-            let accession = format!("SQ.{}", rec.metadata().sha512t24u);
+            let seq = store
+                .sequence_view(digest)
+                .with_context(|| format!("sequence {digest} not found"))?;
+            let accession = format!("SQ.{}", seq.sha512t24u());
             let i = seqs.len();
             seqs.push(SeqEntry { accession, view });
             seq_index_of_digest.insert(digest.clone(), i);
@@ -290,12 +269,7 @@ pub fn compute_vrs_ids_parallel_encoded(
 
     let seqs = &seqs; // share by reference with the scoped workers
 
-    let mut count = 0usize;
-
-    // Shared first-error slot: must outlive the scope so its borrow is valid
-    // for the full lifetime of the scope (scoped threads borrow it).
-    let worker_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
-    let worker_err_ref = &worker_err;
+    let mut summary = VcfSummary::default();
 
     std::thread::scope(|scope| -> Result<()> {
 
@@ -311,148 +285,132 @@ pub fn compute_vrs_ids_parallel_encoded(
             let out_tx = out_tx.clone();
             let handle = scope.spawn(move || {
                 let mut writer = DigestWriter::new(version);
+                let mut skipped = SkippedLines::default();
                 for item in work_rx.iter() {
                     let entry = &seqs[item.seq_index];
-                    let mut results = Vec::with_capacity(item.alts.len());
-                    for alt in &item.alts {
-                        let norm = match normalize_ref(
-                            &entry.view,
-                            item.pos,
-                            item.ref_allele.as_bytes(),
-                            alt.as_bytes(),
-                        ) {
-                            Ok(n) => n,
-                            Err(e) => {
-                                let mut s = worker_err_ref.lock().unwrap();
-                                if s.is_none() {
-                                    *s = Some(anyhow::anyhow!(
-                                        "Failed to normalize variant at {}:{}: {e}",
-                                        item.chrom,
-                                        item.pos + 1
-                                    ));
-                                }
-                                continue;
-                            }
-                        };
-                        let vrs_id = match writer
-                            .normalized_allele_identifier(&entry.accession, &norm)
-                        {
-                            Ok(id) => id,
-                            Err(e) => {
-                                let mut s = worker_err_ref.lock().unwrap();
-                                if s.is_none() {
-                                    *s = Some(anyhow::anyhow!(
-                                        "Normalized allele not valid UTF-8 at {}:{}: {e}",
-                                        item.chrom,
-                                        item.pos + 1
-                                    ));
-                                }
-                                continue;
-                            }
-                        };
-                        results.push(VrsResult {
-                            chrom: item.chrom.clone(),
-                            pos: item.pos,
-                            ref_allele: item.ref_allele.clone(),
-                            alt_allele: alt.clone(),
-                            vrs_id,
-                        });
-                    }
+                    let rec = ParsedRecord {
+                        chrom: &item.chrom,
+                        pos: item.pos,
+                        ref_allele: &item.ref_allele,
+                        alts: &item.alts,
+                    };
+                    let mut results = Vec::new();
+                    let outcome = process_vcf_record(
+                        &rec,
+                        &entry.accession,
+                        &entry.view,
+                        &mut writer,
+                        &mut |r| results.push(r),
+                    )
+                    .and_then(|bad| skipped.check(bad, skip_bad_lines));
                     // Send even empty result sets so the collector can advance the
                     // expected index without stalling.
                     if out_tx.send(OrderedOutput {
                         record_index: item.record_index,
-                        results,
+                        results: outcome
+                            .map(|()| results)
+                            .map_err(|e| at_line(item.line_number, e)),
                     }).is_err()
                     {
                         break;
                     }
                 }
+                skipped
             });
             worker_handles.push(handle);
         }
-        drop(out_tx); // workers hold the only remaining senders
 
         // Reader thread: parse the VCF and dispatch work round-robin.
-        let reader_handle = scope.spawn(move || -> Result<u64> {
+        let reader_handle = scope.spawn(move || -> Result<SkippedLines> {
             let mut reader = open_vcf(vcf_path)?;
-            let mut line_buf = String::new();
+            let mut line_buf = Vec::new();
             let mut record_index: u64 = 0;
             let mut next_worker = 0usize;
+            let mut skipped = SkippedLines::default();
 
-            while read_vcf_line(&mut *reader, &mut line_buf)? {
-                let Some(rec) = parse_vcf_record(&line_buf) else {
-                    continue;
-                };
-                let seq_index = match chrom_to_seq_index.get(rec.chrom) {
-                    Some(&i) => i,
-                    None => continue, // unknown chrom: skip (matches serial)
-                };
-                let alts: Vec<String> = rec.real_alts().map(|s| s.to_string()).collect();
-                if alts.is_empty() {
-                    continue;
-                }
-
-                let item = WorkItem {
-                    record_index,
-                    seq_index,
-                    pos: rec.pos,
-                    chrom: rec.chrom.to_string(),
-                    ref_allele: rec.ref_allele.to_string(),
-                    alts,
-                };
-                record_index += 1;
-                // If a worker has hung up, stop early.
-                if work_txs[next_worker].send(item).is_err() {
+            for line_number in 1.. {
+                let more = read_vcf_line(&mut *reader, &mut line_buf)
+                    .map_err(|e| at_line(line_number, e))?;
+                if !more {
                     break;
                 }
-                next_worker = (next_worker + 1) % n_workers;
+                let bad = match parse_vcf_record(&line_buf) {
+                    Ok(None) => continue,
+                    Ok(Some(rec)) => match chrom_to_seq_index.get(rec.chrom) {
+                        Some(&seq_index) => {
+                            let item = WorkItem {
+                                record_index,
+                                line_number,
+                                seq_index,
+                                pos: rec.pos,
+                                chrom: rec.chrom.to_string(),
+                                ref_allele: rec.ref_allele.to_string(),
+                                alts: rec.alts.to_string(),
+                            };
+                            record_index += 1;
+                            // A worker hangs up once the collector has stopped.
+                            if work_txs[next_worker].send(item).is_err() {
+                                break;
+                            }
+                            next_worker = (next_worker + 1) % n_workers;
+                            continue;
+                        }
+                        None => BadLine::UnknownChromosome(rec.chrom.to_string()),
+                    },
+                    Err(reason) => BadLine::Unparseable(reason),
+                };
+                if let Err(e) = skipped.check(Some(bad), skip_bad_lines) {
+                    // Through the collector, so that a bad line before this one
+                    // is the one reported.
+                    let _ = out_tx.send(OrderedOutput {
+                        record_index,
+                        results: Err(at_line(line_number, e)),
+                    });
+                    break;
+                }
             }
             // Dropping all work senders signals workers to finish.
-            drop(work_txs);
-            Ok(record_index)
+            Ok(skipped)
         });
 
-        // Collector: reorder OrderedOutput by record_index and emit in order.
-        // Buffer out-of-order records in a HashMap keyed by index.
-        let mut pending: HashMap<u64, Vec<VrsResult>> = HashMap::new();
+        // Collector: take records in input order, buffering those that arrive
+        // early in a HashMap keyed by index, and stop at the first error.
+        let mut pending: HashMap<u64, Result<Vec<VrsResult>>> = HashMap::new();
         let mut next_emit: u64 = 0;
-        for out in out_rx.iter() {
+        let mut outcome = Ok(());
+        'collect: for out in out_rx.iter() {
             pending.insert(out.record_index, out.results);
             while let Some(results) = pending.remove(&next_emit) {
-                for r in results {
-                    on_result_ordered(r);
-                    count += 1;
+                match results {
+                    Ok(results) => {
+                        summary.results += results.len();
+                        results.into_iter().for_each(&mut on_result_ordered);
+                    }
+                    Err(e) => {
+                        outcome = Err(e);
+                        break 'collect;
+                    }
                 }
                 next_emit += 1;
             }
         }
-        // Drain any stragglers (should be none if all workers completed).
-        while let Some(results) = pending.remove(&next_emit) {
-            for r in results {
-                on_result_ordered(r);
-                count += 1;
-            }
-            next_emit += 1;
-        }
+        // After an error, hang up on the workers, which hang up on the reader.
+        drop(out_rx);
 
-        // Surface reader errors (e.g. bad POS) and worker panics.
-        reader_handle
+        let read = reader_handle
             .join()
-            .map_err(|_| anyhow::anyhow!("VCF reader thread panicked"))??;
+            .map_err(|_| anyhow::anyhow!("VCF reader thread panicked"))?;
         for h in worker_handles {
-            h.join()
+            summary.skipped += h
+                .join()
                 .map_err(|_| anyhow::anyhow!("VRS worker thread panicked"))?;
         }
-        // Surface the first worker error (if any), matching the serial path's
-        // error behaviour on malformed input.
-        if let Some(e) = worker_err_ref.lock().unwrap().take() {
-            return Err(e);
-        }
+        outcome?;
+        summary.skipped += read?;
         Ok(())
     })?;
 
-    Ok(count)
+    Ok(summary)
 }
 
 // ── BGZF-block-parallel, encoded-on-the-fly API ─────────────────────────
@@ -482,23 +440,20 @@ pub fn compute_vrs_ids_parallel_encoded(
 const PARALLEL_CHANNEL_CAPACITY: usize = 64;
 
 /// Results for a run of VCF lines, accumulated into `items` by the caller's
-/// `add` function (on the worker for block interiors). `n` counts results;
-/// `err` holds the first error in line order.
+/// `add` function (on the worker for block interiors).
+#[derive(Default)]
 struct BlockOut<B> {
     items: B,
-    n: usize,
+    summary: VcfSummary,
+    /// Lines read, headers and skipped ones included.
+    lines: usize,
+    /// The error that ended the run, which is about the last of `lines`.
     err: Option<anyhow::Error>,
 }
 
-impl<B: Default> BlockOut<B> {
-    fn new() -> Self {
-        BlockOut { items: B::default(), n: 0, err: None }
-    }
-}
-
 /// Per-block processing output from a worker.
+#[derive(Default)]
 struct BgzfBlockResult<B> {
-    batch_id: usize,
     /// Bytes before the first `\n` in the decompressed block. Only meaningful
     /// when `had_newline == true` -- in that case these bytes belong to the line
     /// that started in a previous block and finishes here. Empty otherwise.
@@ -507,8 +462,8 @@ struct BgzfBlockResult<B> {
     /// true`. If `had_newline == false` the entire decompressed block is stored
     /// here; the collector accumulates it into `prev_tail` verbatim.
     tail_fragment: Vec<u8>,
-    /// VRS results (and first error) for every complete line fully inside this
-    /// block, in line order. Empty when `had_newline == false`.
+    /// What came of every complete line fully inside this block, in line order.
+    /// Empty when `had_newline == false`.
     out: BlockOut<B>,
     /// Whether this block's decompressed payload contained at least one `\n`.
     /// `false` means the block is entirely interior to a single VCF line that
@@ -518,25 +473,28 @@ struct BgzfBlockResult<B> {
 
 /// Read the next raw BGZF block from `reader`. Returns `Ok(None)` at EOF,
 /// `Ok(Some(bytes))` with the full block (header + deflate + trailer) --
-/// possibly the zero-length EOF block at the end of a BGZF stream. No
-/// decompression happens here; this is raw I/O only.
+/// possibly the zero-length EOF block at the end of a BGZF stream. A file that
+/// ends inside a block is cut short, which is an error. No decompression happens
+/// here; this is raw I/O only.
 fn read_raw_bgzf_block<R: std::io::Read>(reader: &mut R) -> Result<Option<Vec<u8>>> {
     // BGZF header is 18 bytes: 12 bytes of fixed gzip/FEXTRA, then a 6-byte
     // "extra subfield" where bytes 12-13 are the `BC` subfield id and bytes
     // 16-17 are BSIZE (u16 little-endian). Total block size is `BSIZE + 1`.
-    let mut header = [0u8; 18];
-    match reader.read_exact(&mut header) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e.into()),
-    }
+    const CUT_SHORT: &str = "the bgzip file is cut short: it ends inside a block";
+    let mut header = Vec::with_capacity(18);
+    reader.take(18).read_to_end(&mut header)?;
     // Some BGZF files (notably gnomAD VCFs) append non-BGZF trailing bytes after
     // the stream's EOF marker. Match flate2::MultiGzDecoder's behavior (used by
-    // open_vcf) and treat non-BGZF content as end-of-stream.
-    if header[0] != 0x1f
-        || header[1] != 0x8b
-        || header[2] != 0x08
-        || (header[3] & 0x04) == 0
+    // open_vcf) and treat non-BGZF content as end-of-stream. Fewer bytes than a
+    // header are such content only if they do not start like a gzip block.
+    let starts_like_gzip = header.iter().zip([0x1f, 0x8b, 0x08]).all(|(&b, magic)| b == magic);
+    if header.is_empty() || !starts_like_gzip {
+        return Ok(None);
+    }
+    if header.len() < 18 {
+        return Err(anyhow::anyhow!(CUT_SHORT));
+    }
+    if (header[3] & 0x04) == 0
         || header[12] != b'B'
         || header[13] != b'C'
     {
@@ -552,7 +510,7 @@ fn read_raw_bgzf_block<R: std::io::Read>(reader: &mut R) -> Result<Option<Vec<u8
     let mut block = Vec::with_capacity(total);
     block.extend_from_slice(&header);
     block.resize(total, 0);
-    reader.read_exact(&mut block[18..])?;
+    reader.read_exact(&mut block[18..]).context(CUT_SHORT)?;
     Ok(Some(block))
 }
 
@@ -564,107 +522,36 @@ fn decompress_bgzf_block(block: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Parse one complete VCF data line (bytes, no trailing newline) and, on
-/// success, append one `VrsResult` per non-symbolic ALT allele to `out`.
-/// Each result is handed to `add`; the first error is kept in `out.err`.
+/// Process one complete VCF line (bytes, no trailing newline) into `out`, handing
+/// one `VrsResult` per sequence ALT allele to `add`. An error goes to `out.err`,
+/// and the caller must then stop.
 ///
 /// Computes VRS via the canonical encoded `RefView` path: the chromosome is
 /// looked up in `chrom_to_seq_index` to find its shared [`SeqEntry`], and each
 /// allele is normalized against that entry's [`RefView`] (decode-on-the-fly).
-fn process_vcf_line_bytes<B>(
+fn process_block_line<B>(
     line: &[u8],
     seqs: &[SeqEntry<'_>],
     chrom_to_seq_index: &HashMap<String, usize>,
     digest_writer: &mut DigestWriter,
+    skip_bad_lines: bool,
     add: &impl Fn(&mut B, VrsResult),
     out: &mut BlockOut<B>,
 ) {
-    // Strip trailing \r (Windows-style line endings inside a block).
-    let line = if line.last() == Some(&b'\r') {
-        &line[..line.len() - 1]
-    } else {
-        line
+    let BlockOut { items, summary, lines, err } = out;
+    *lines += 1;
+    let find_sequence = |chrom: &str| {
+        Ok(chrom_to_seq_index.get(chrom).map(|&i| {
+            let entry = &seqs[i];
+            (entry.accession.as_str(), &entry.view)
+        }))
     };
-    if line.is_empty() || line[0] == b'#' {
-        return;
-    }
-    let mut fields = line.splitn(6, |&b| b == b'\t');
-    let chrom_b = match fields.next() { Some(f) => f, None => return };
-    let pos_b = match fields.next() { Some(f) => f, None => return };
-    let _id_b = match fields.next() { Some(f) => f, None => return };
-    let ref_b = match fields.next() { Some(f) => f, None => return };
-    let alt_b = match fields.next() { Some(f) => f, None => return };
-
-    let chrom = match std::str::from_utf8(chrom_b) {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    let pos: u64 = match std::str::from_utf8(pos_b)
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-    {
-        // matches serial parse_vcf_record (vcf_core.rs): POS is 1-based, so
-        // POS<1 is malformed -> skip, exactly like an unparseable POS.
-        Some(p) if p >= 1 => p - 1,
-        _ => return,
-    };
-    let ref_str = match std::str::from_utf8(ref_b) {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    let alt_field = match std::str::from_utf8(alt_b) {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-
-    // Unknown chromosome: skip (matches serial).
-    let &seq_index = match chrom_to_seq_index.get(chrom) {
-        Some(i) => i,
-        None => return,
-    };
-    let entry = &seqs[seq_index];
-
-    for alt in alt_field.split(',') {
-        if !is_real_alt(alt) {
-            continue;
-        }
-        let norm = match normalize_ref(&entry.view, pos, ref_str.as_bytes(), alt.as_bytes()) {
-            Ok(n) => n,
-            Err(e) => {
-                record_first_err(
-                    &mut out.err,
-                    anyhow::anyhow!("Failed to normalize variant at {}:{}: {}", chrom, pos + 1, e),
-                );
-                continue;
-            }
-        };
-        let vrs_id = match digest_writer.normalized_allele_identifier(&entry.accession, &norm) {
-            Ok(id) => id,
-            Err(e) => {
-                record_first_err(
-                    &mut out.err,
-                    anyhow::anyhow!(
-                        "Normalized allele is not valid UTF-8 at {}:{}: {}",
-                        chrom,
-                        pos + 1,
-                        e
-                    ),
-                );
-                continue;
-            }
-        };
-        add(
-            &mut out.items,
-            VrsResult {
-                chrom: chrom.to_string(),
-                pos,
-                ref_allele: ref_str.to_string(),
-                alt_allele: alt.to_string(),
-                vrs_id,
-            },
-        );
-        out.n += 1;
-    }
+    *err = process_vcf_line(line, find_sequence, digest_writer, &mut |r| {
+        add(items, r);
+        summary.results += 1;
+    })
+    .and_then(|bad| summary.skipped.check(bad, skip_bad_lines))
+    .err();
 }
 
 /// Decompress one block, split into head_fragment / complete_lines /
@@ -672,81 +559,56 @@ fn process_vcf_line_bytes<B>(
 /// path. All CPU-heavy work (inflate + normalize + digest) happens here, on a
 /// worker thread.
 fn process_bgzf_block<B: Default>(
-    batch_id: usize,
     raw_block: &[u8],
     seqs: &[SeqEntry<'_>],
     chrom_to_seq_index: &HashMap<String, usize>,
     digest_writer: &mut DigestWriter,
+    skip_bad_lines: bool,
     add: &impl Fn(&mut B, VrsResult),
-) -> BgzfBlockResult<B> {
-    let decompressed = match decompress_bgzf_block(raw_block) {
-        Ok(d) => d,
-        Err(e) => {
-            let mut out = BlockOut::new();
-            out.err = Some(e);
-            return BgzfBlockResult {
-                batch_id,
-                head_fragment: Vec::new(),
-                tail_fragment: Vec::new(),
-                out,
-                had_newline: false,
-            };
-        }
-    };
-    if decompressed.is_empty() {
-        // BGZF EOF block or empty block -- contributes nothing.
-        return BgzfBlockResult {
-            batch_id,
-            head_fragment: Vec::new(),
-            tail_fragment: Vec::new(),
-            out: BlockOut::new(),
-            had_newline: false,
-        };
-    }
+) -> Result<BgzfBlockResult<B>> {
+    let decompressed = decompress_bgzf_block(raw_block)?;
 
     let first_nl = decompressed.iter().position(|&b| b == b'\n');
     let last_nl = decompressed.iter().rposition(|&b| b == b'\n');
 
     // If the block has no newline at all, it sits entirely inside a single VCF
-    // line that spans multiple BGZF blocks (common with very long INFO fields).
-    // Emit nothing; stash the whole decompressed payload in `tail_fragment` so
-    // the collector accumulates it into `prev_tail` without treating it as a
-    // complete line.
-    let (first, last) = match (first_nl, last_nl) {
-        (Some(f), Some(l)) => (f, l),
-        _ => {
-            return BgzfBlockResult {
-                batch_id,
-                head_fragment: Vec::new(),
-                tail_fragment: decompressed,
-                out: BlockOut::new(),
-                had_newline: false,
-            };
-        }
+    // line that spans multiple BGZF blocks (common with very long INFO fields),
+    // or it is the empty BGZF EOF block. Emit nothing; stash the whole
+    // decompressed payload in `tail_fragment` so the collector accumulates it
+    // into `prev_tail` without treating it as a complete line.
+    let (Some(first), Some(last)) = (first_nl, last_nl) else {
+        return Ok(BgzfBlockResult {
+            tail_fragment: decompressed,
+            ..Default::default()
+        });
     };
 
-    // Block has >=1 newline: split head / middle / tail. The middle slice is
-    // empty when `first == last` (single newline); `split(b'\n')` on an empty
-    // slice yields one empty chunk which is filtered below.
-    let head_fragment = decompressed[..first].to_vec();
-    let tail_fragment = decompressed[last + 1..].to_vec();
-    let middle_slice: &[u8] = &decompressed[first + 1..last + 1];
-
-    let mut out = BlockOut::new();
-    for line in middle_slice.split(|&b| b == b'\n') {
-        if line.is_empty() {
-            continue;
+    // Block has >=1 newline: split head / middle / tail. There is no middle when
+    // `first == last` (single newline).
+    let mut out = BlockOut::default();
+    if first < last {
+        for line in decompressed[first + 1..last].split(|&b| b == b'\n') {
+            process_block_line(
+                line,
+                seqs,
+                chrom_to_seq_index,
+                digest_writer,
+                skip_bad_lines,
+                add,
+                &mut out,
+            );
+            if out.err.is_some() {
+                break;
+            }
         }
-        process_vcf_line_bytes(line, seqs, chrom_to_seq_index, digest_writer, add, &mut out);
     }
 
-    BgzfBlockResult {
-        batch_id,
-        head_fragment,
-        tail_fragment,
+    Ok(BgzfBlockResult {
+        head_fragment: decompressed[..first].to_vec(),
+        tail_fragment: decompressed[last + 1..].to_vec(),
         out,
         had_newline: true,
-    }
+    })
 }
 
 /// Build the shared per-sequence table (accession + canonical [`RefView`]) and
@@ -767,10 +629,10 @@ fn build_seq_table<'a>(
             let view = ref_view_for(store, digest.as_str()).with_context(|| {
                 format!("sequence {digest} not resident/encoded in readonly store")
             })?;
-            let rec = store
-                .get_sequence(digest.as_str())
-                .with_context(|| format!("get_sequence {digest}"))?;
-            let accession = format!("SQ.{}", rec.metadata().sha512t24u);
+            let seq = store
+                .sequence_view(digest)
+                .with_context(|| format!("sequence {digest} not found"))?;
+            let accession = format!("SQ.{}", seq.sha512t24u());
             let i = seqs.len();
             seqs.push(SeqEntry { accession, view });
             seq_index_of_digest.insert(digest.clone(), i);
@@ -791,26 +653,27 @@ fn build_seq_table<'a>(
 /// exact VCF order. Only one block's tail fragment plus the current reorder gap
 /// sit in memory, so peak RSS stays in the tens of MB.
 ///
-/// Output is byte-identical to [`compute_vrs_ids_streaming_readonly`] on
-/// well-formed input. On malformed input (e.g. a REF extending past the
-/// sequence end) it returns the first `Err`, matching the serial path.
+/// Output is byte-identical to [`compute_vrs_ids_streaming_readonly`], for every
+/// choice of `skip_bad_lines`.
 ///
 /// The caller must make all referenced sequences resident (encoded) first, then
-/// `into_readonly()`. Returns the number of results emitted.
+/// `into_readonly()`.
 pub fn compute_vrs_ids_parallel_bgzf_encoded_with_sink<F: FnMut(VrsResult)>(
     store: &ReadonlyRefgetStore,
     name_to_digest: &HashMap<String, String>,
     vcf_path: &str,
     num_workers: usize,
     version: VrsVersion,
+    skip_bad_lines: bool,
     mut on_result: F,
-) -> Result<usize> {
+) -> Result<VcfSummary> {
     bgzf_encoded_pipeline(
         store,
         name_to_digest,
         vcf_path,
         num_workers,
         version,
+        skip_bad_lines,
         |b: &mut Vec<VrsResult>, r| b.push(r),
         |b| b.into_iter().for_each(&mut on_result),
     )
@@ -820,15 +683,17 @@ pub fn compute_vrs_ids_parallel_bgzf_encoded_with_sink<F: FnMut(VrsResult)>(
 /// generic over what a block's results become. Workers fold each result into a
 /// per-block `B` with `add` (so per-result work such as output formatting runs
 /// in parallel); the collector hands each `B` to `on_block` in VCF order.
+#[allow(clippy::too_many_arguments)]
 fn bgzf_encoded_pipeline<B, A, S>(
     store: &ReadonlyRefgetStore,
     name_to_digest: &HashMap<String, String>,
     vcf_path: &str,
     num_workers: usize,
     version: VrsVersion,
+    skip_bad_lines: bool,
     add: A,
     mut on_block: S,
-) -> Result<usize>
+) -> Result<VcfSummary>
 where
     B: Default + Send,
     A: Fn(&mut B, VrsResult) + Sync,
@@ -850,11 +715,13 @@ where
     let seqs = &seqs;
     let chrom_to_seq_index = &chrom_to_seq_index;
 
-    std::thread::scope(|s| -> Result<usize> {
+    std::thread::scope(|s| -> Result<VcfSummary> {
         let (block_tx, block_rx) =
             crossbeam_channel::bounded::<(usize, Vec<u8>)>(PARALLEL_CHANNEL_CAPACITY);
         let (result_tx, result_rx) =
-            crossbeam_channel::bounded::<BgzfBlockResult<B>>(PARALLEL_CHANNEL_CAPACITY);
+            crossbeam_channel::bounded::<(usize, Result<BgzfBlockResult<B>>)>(
+                PARALLEL_CHANNEL_CAPACITY,
+            );
 
         // Reader thread: raw block I/O only. No decompression, no parsing.
         let reader_handle = s.spawn(move || -> Result<()> {
@@ -877,15 +744,15 @@ where
             let handle = s.spawn(move || {
                 let mut digest_writer = DigestWriter::new(version);
                 while let Ok((batch_id, raw_block)) = block_rx.recv() {
-                    let br = process_bgzf_block(
-                        batch_id,
+                    let block = process_bgzf_block(
                         &raw_block,
                         seqs,
                         chrom_to_seq_index,
                         &mut digest_writer,
+                        skip_bad_lines,
                         add,
                     );
-                    if result_tx.send(br).is_err() {
+                    if result_tx.send((batch_id, block)).is_err() {
                         break;
                     }
                 }
@@ -901,148 +768,82 @@ where
         // run starting at `next_batch_id`. Each processed block's results are
         // emitted through the sink and dropped, so only one block's
         // tail_fragment and the current reorder gap sit in memory.
-        let mut first_err: Option<anyhow::Error> = None;
-        let mut count: usize = 0;
+        let mut summary = VcfSummary::default();
+        let mut lines_read: usize = 0;
         let mut prev_tail: Vec<u8> = Vec::new();
         let mut stitch_writer = DigestWriter::new(version);
-        let mut pending: HashMap<usize, BgzfBlockResult<B>> = HashMap::new();
+        let mut pending: HashMap<usize, Result<BgzfBlockResult<B>>> = HashMap::new();
         let mut next_batch_id: usize = 0;
 
-        // Hand one run of results to the sink, keeping the first error.
-        fn emit<B>(
-            out: BlockOut<B>,
-            on_block: &mut impl FnMut(B),
-            count: &mut usize,
-            first_err: &mut Option<anyhow::Error>,
-        ) {
-            if let Some(e) = out.err {
-                record_first_err(first_err, e);
-            }
-            *count += out.n;
+        // Hand one run of results to the sink, then stop if an error ended it.
+        let mut emit = |out: BlockOut<B>| -> Result<()> {
             on_block(out.items);
-        }
-
-        #[allow(clippy::too_many_arguments)]
-        fn process_block<B: Default>(
-            block: BgzfBlockResult<B>,
-            next_batch_id: usize,
-            prev_tail: &mut Vec<u8>,
-            stitch_writer: &mut DigestWriter,
-            seqs: &[SeqEntry<'_>],
-            chrom_to_seq_index: &HashMap<String, usize>,
-            add: &impl Fn(&mut B, VrsResult),
-            on_block: &mut impl FnMut(B),
-            count: &mut usize,
-            first_err: &mut Option<anyhow::Error>,
-        ) {
-            if !block.had_newline {
-                // Block sits entirely inside a single VCF line that spans
-                // multiple BGZF blocks. Accumulate bytes into prev_tail; the
-                // line completes when a later block produces its first `\n`.
-                if let Some(e) = block.out.err {
-                    record_first_err(first_err, e);
-                }
-                prev_tail.extend_from_slice(&block.tail_fragment);
-                return;
+            summary.results += out.summary.results;
+            summary.skipped += out.summary.skipped;
+            lines_read += out.lines;
+            match out.err {
+                Some(e) => Err(at_line(lines_read, e)),
+                None => Ok(()),
             }
-
-            // Block contains >=1 newline. Stitch prev.tail + this.head into the
-            // line that straddles the boundary and process it. For
-            // next_batch_id == 0 with empty prev_tail the "stitched" bytes are
-            // typically the header line.
-            let mut stitched = std::mem::take(prev_tail);
-            stitched.extend_from_slice(&block.head_fragment);
-            if !stitched.is_empty() || next_batch_id > 0 {
-                let mut out = BlockOut::new();
-                process_vcf_line_bytes(
-                    &stitched,
-                    seqs,
-                    chrom_to_seq_index,
-                    stitch_writer,
-                    add,
-                    &mut out,
-                );
-                emit(out, on_block, count, first_err);
-            }
-            emit(block.out, on_block, count, first_err);
-            *prev_tail = block.tail_fragment;
-        }
-
-        while let Ok(br) = result_rx.recv() {
-            pending.insert(br.batch_id, br);
-            while let Some(block) = pending.remove(&next_batch_id) {
-                process_block(
-                    block,
-                    next_batch_id,
-                    &mut prev_tail,
-                    &mut stitch_writer,
-                    seqs,
-                    chrom_to_seq_index,
-                    add,
-                    &mut on_block,
-                    &mut count,
-                    &mut first_err,
-                );
-                next_batch_id += 1;
-            }
-        }
-        // Drain anything left (only if the channel closed with gaps, which
-        // shouldn't happen in practice).
-        let mut remaining_ids: Vec<usize> = pending.keys().copied().collect();
-        remaining_ids.sort_unstable();
-        for id in remaining_ids {
-            if let Some(block) = pending.remove(&id) {
-                process_block(
-                    block,
-                    id,
-                    &mut prev_tail,
-                    &mut stitch_writer,
-                    seqs,
-                    chrom_to_seq_index,
-                    add,
-                    &mut on_block,
-                    &mut count,
-                    &mut first_err,
-                );
-            }
-        }
-
-        // Final unterminated line (if any).
-        if !prev_tail.is_empty() {
-            let mut out = BlockOut::new();
-            process_vcf_line_bytes(
-                &prev_tail,
+        };
+        // Process the line whose pieces were stitched together from several blocks.
+        let mut process_stitched = |line: &[u8]| {
+            let mut out = BlockOut::default();
+            process_block_line(
+                line,
                 seqs,
                 chrom_to_seq_index,
                 &mut stitch_writer,
+                skip_bad_lines,
                 add,
                 &mut out,
             );
-            emit(out, &mut on_block, &mut count, &mut first_err);
-        }
+            out
+        };
 
-        // Surface reader / worker panics.
-        match reader_handle.join() {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                record_first_err(&mut first_err, e);
-            }
-            Err(_) => {
-                record_first_err(
-                    &mut first_err,
-                    anyhow::anyhow!("BGZF reader thread panicked"),
-                );
+        let mut outcome = Ok(());
+        'collect: while let Ok((batch_id, block)) = result_rx.recv() {
+            pending.insert(batch_id, block);
+            while let Some(block) = pending.remove(&next_batch_id) {
+                next_batch_id += 1;
+                outcome = block.and_then(|block| {
+                    if !block.had_newline {
+                        // Block sits entirely inside a single VCF line that spans
+                        // multiple BGZF blocks. Accumulate bytes into prev_tail; the
+                        // line completes when a later block produces its first `\n`.
+                        prev_tail.extend_from_slice(&block.tail_fragment);
+                        return Ok(());
+                    }
+                    // Block contains >=1 newline. Stitch prev.tail + this.head into
+                    // the line that straddles the boundary and process it first.
+                    prev_tail.extend_from_slice(&block.head_fragment);
+                    emit(process_stitched(&prev_tail))?;
+                    prev_tail = block.tail_fragment;
+                    emit(block.out)
+                });
+                if outcome.is_err() {
+                    break 'collect;
+                }
             }
         }
+        // After an error, hang up on the workers, which hang up on the reader.
+        drop(result_rx);
+
+        let read = reader_handle
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("BGZF reader thread panicked")));
         for h in worker_handles {
-            if h.join().is_err() && first_err.is_none() {
-                first_err = Some(anyhow::anyhow!("VRS worker thread panicked"));
-            }
+            h.join()
+                .map_err(|_| anyhow::anyhow!("VRS worker thread panicked"))?;
         }
-        if let Some(e) = first_err {
-            return Err(e);
+        outcome?;
+        read?;
+
+        // Final unterminated line (if any).
+        if !prev_tail.is_empty() {
+            emit(process_stitched(&prev_tail))?;
         }
-        Ok(count)
+        Ok(summary)
     })
 }
 
@@ -1067,15 +868,17 @@ fn push_tsv_row(buf: &mut Vec<u8>, r: &VrsResult) {
 /// result in exact VCF order. BGZF input uses the BGZF-block pipeline with rows
 /// formatted on the workers (a single collector formatting every row starves
 /// the workers); plain or gzip input uses [`compute_vrs_ids_parallel_encoded`],
-/// which is bound by its single reader. Returns the number of rows written.
+/// which is bound by its single reader. After an error, `out` holds the rows of
+/// the lines before it.
 pub fn compute_vrs_ids_parallel_to_tsv(
     store: &mut RefgetStore,
     collection_digest: &str,
     vcf_path: &str,
     threads: usize,
     version: VrsVersion,
+    skip_bad_lines: bool,
     out: impl Write,
-) -> Result<usize> {
+) -> Result<VcfSummary> {
     let name_to_digest = build_name_to_digest(store, collection_digest)?;
     for digest in name_to_digest.values() {
         ensure_resident(store, digest)?;
@@ -1092,55 +895,78 @@ pub fn compute_vrs_ids_parallel_to_tsv(
             write_err = w.write_all(bytes).err();
         }
     };
-    let n = if bgzf {
+    let summary = if bgzf {
         bgzf_encoded_pipeline(
             store,
             &name_to_digest,
             vcf_path,
             threads,
             version,
+            skip_bad_lines,
             |b: &mut Vec<u8>, r| push_tsv_row(b, &r),
             |b| write(&b),
         )?
     } else {
         let mut row = Vec::new();
-        compute_vrs_ids_parallel_encoded(store, &name_to_digest, vcf_path, threads, version, |r| {
-            row.clear();
-            push_tsv_row(&mut row, &r);
-            write(&row);
-        })?
+        compute_vrs_ids_parallel_encoded(
+            store,
+            &name_to_digest,
+            vcf_path,
+            threads,
+            version,
+            skip_bad_lines,
+            |r| {
+                row.clear();
+                push_tsv_row(&mut row, &r);
+                write(&row);
+            },
+        )?
     };
     if let Some(e) = write_err {
         return Err(e.into());
     }
     w.flush()?;
-    Ok(n)
+    Ok(summary)
 }
 
 // ── Vec-collecting APIs (convenience wrappers) ──────────────────────────
 
-/// Convenience wrapper: collects all VRS results into a Vec.
+/// Convenience wrapper: collects all VRS results into a Vec, and returns the
+/// lines skipped with it.
 pub fn compute_vrs_ids_from_vcf(
     store: &mut RefgetStore,
     collection_digest: &str,
     vcf_path: &str,
     version: VrsVersion,
-) -> Result<Vec<VrsResult>> {
+    skip_bad_lines: bool,
+) -> Result<(Vec<VrsResult>, SkippedLines)> {
     let mut results = Vec::new();
-    compute_vrs_ids_streaming(store, collection_digest, vcf_path, version, |r| results.push(r))?;
-    Ok(results)
+    let on_result = |r| results.push(r);
+    let summary =
+        compute_vrs_ids_streaming(store, collection_digest, vcf_path, version, skip_bad_lines, on_result)?;
+    Ok((results, summary.skipped))
 }
 
-/// Collect all VRS results from a pre-loaded read-only store.
+/// Collect all VRS results from a pre-loaded read-only store, with the lines
+/// skipped.
 pub fn compute_vrs_ids_from_vcf_readonly(
     store: &ReadonlyRefgetStore,
     name_to_digest: &HashMap<String, String>,
     vcf_path: &str,
     version: VrsVersion,
-) -> Result<Vec<VrsResult>> {
+    skip_bad_lines: bool,
+) -> Result<(Vec<VrsResult>, SkippedLines)> {
     let mut results = Vec::new();
-    compute_vrs_ids_streaming_readonly(store, name_to_digest, vcf_path, version, |r| results.push(r))?;
-    Ok(results)
+    let on_result = |r| results.push(r);
+    let summary = compute_vrs_ids_streaming_readonly(
+        store,
+        name_to_digest,
+        vcf_path,
+        version,
+        skip_bad_lines,
+        on_result,
+    )?;
+    Ok((results, summary.skipped))
 }
 
 #[cfg(test)]
@@ -1149,39 +975,38 @@ mod tests {
 
     #[test]
     fn header_line_is_none() {
-        assert!(parse_vcf_record("##fileformat=VCFv4.2").is_none());
-        assert!(parse_vcf_record("#CHROM\tPOS\tID\tREF\tALT").is_none());
+        assert!(parse_vcf_record("##fileformat=VCFv4.2").unwrap().is_none());
+        assert!(parse_vcf_record("#CHROM\tPOS\tID\tREF\tALT").unwrap().is_none());
     }
 
     #[test]
     fn blank_line_is_none() {
-        assert!(parse_vcf_record("").is_none());
-        assert!(parse_vcf_record("\n").is_none());
-        assert!(parse_vcf_record("\r\n").is_none());
+        assert!(parse_vcf_record("").unwrap().is_none());
+        assert!(parse_vcf_record("\n").unwrap().is_none());
+        assert!(parse_vcf_record("\r\n").unwrap().is_none());
     }
 
     #[test]
-    fn too_few_fields_is_none() {
-        assert!(parse_vcf_record("chr1\t100\t.\tA").is_none());
-        assert!(parse_vcf_record("chr1\t100").is_none());
+    fn too_few_fields_is_an_error() {
+        assert!(parse_vcf_record("chr1\t100\t.\tA").is_err());
+        assert!(parse_vcf_record("chr1\t100").is_err());
     }
 
     #[test]
-    fn non_numeric_pos_is_none() {
-        assert!(parse_vcf_record("chr1\tNOPE\t.\tA\tG").is_none());
+    fn non_numeric_pos_is_an_error() {
+        assert!(parse_vcf_record("chr1\tNOPE\t.\tA\tG").is_err());
     }
 
     #[test]
-    fn pos_zero_is_none() {
-        // POS is 1-based; POS=0 is malformed and must be skipped, NOT
-        // saturated to interbase 0. The BGZF parallel worker
-        // (process_vcf_line_bytes) shares this contract.
-        assert!(parse_vcf_record("chr1\t0\t.\tA\tG").is_none());
+    fn pos_zero_is_an_error() {
+        // POS is 1-based; POS=0 is malformed and must NOT be saturated to
+        // interbase 0.
+        assert!(parse_vcf_record("chr1\t0\t.\tA\tG").is_err());
     }
 
     #[test]
     fn normal_line_parses() {
-        let rec = parse_vcf_record("chr1\t100\trs1\tA\tG\t.\tPASS\tINFO").unwrap();
+        let rec = parse_vcf_record("chr1\t100\trs1\tA\tG\t.\tPASS\tINFO").unwrap().unwrap();
         assert_eq!(rec.chrom, "chr1");
         assert_eq!(rec.pos, 99); // 1-based 100 -> 0-based interbase 99
         assert_eq!(rec.ref_allele, "A");
@@ -1191,13 +1016,13 @@ mod tests {
 
     #[test]
     fn pos_one_saturates() {
-        let rec = parse_vcf_record("chr1\t1\t.\tA\tG").unwrap();
+        let rec = parse_vcf_record("chr1\t1\t.\tA\tG").unwrap().unwrap();
         assert_eq!(rec.pos, 0);
     }
 
     #[test]
     fn multi_alt_filters_symbolic_and_missing() {
-        let rec = parse_vcf_record("chr1\t100\t.\tA\tG,<DEL>,*,.,,T").unwrap();
+        let rec = parse_vcf_record("chr1\t100\t.\tA\tG,<DEL>,*,.,T").unwrap().unwrap();
         let alts: Vec<&str> = rec.real_alts().collect();
         assert_eq!(alts, vec!["G", "T"]);
     }

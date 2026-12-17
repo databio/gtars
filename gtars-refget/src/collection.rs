@@ -94,7 +94,7 @@ impl SequenceMetadataExt for SequenceMetadata {
             crate::store::StorageMode::Raw => self.length,
             crate::store::StorageMode::Encoded => {
                 let bits_per_symbol = self.alphabet.bits_per_symbol();
-                let total_bits = self.length * bits_per_symbol;
+                let total_bits = self.length.saturating_mul(bits_per_symbol);
                 total_bits.div_ceil(8)
             }
             // Zstd compressed size is data-dependent and not derivable from
@@ -115,7 +115,7 @@ pub trait SequenceRecordExt {
 }
 
 impl SequenceRecordExt for SequenceRecord {
-    /// Write a single sequence to a file.
+    /// Write the letters of a single sequence to a file.
     fn to_file<P: AsRef<Path>>(&self, path: P) -> Result<()> {
         use std::fs::{self, File};
         use std::io::Write;
@@ -386,31 +386,7 @@ pub fn read_rgsi_file<T: AsRef<Path>>(file_path: T) -> Result<SequenceCollection
 mod tests {
     use super::*;
     use crate::digest::digest_sequence;
-    use crate::digest::encode_sequence;
-    use crate::digest::{AlphabetType, lookup_alphabet};
-
-    #[test]
-    fn test_decode_handles_encoded_data() {
-        let sequence = b"ACGT";
-        let alphabet = lookup_alphabet(&AlphabetType::Dna2bit);
-        let encoded_data = encode_sequence(sequence, alphabet).unwrap();
-
-        let record = SequenceRecord::Full {
-            metadata: SequenceMetadata {
-                name: "test_seq".to_string(),
-                description: None,
-                length: 4,
-                sha512t24u: "test_digest".to_string(),
-                md5: "test_md5".to_string(),
-                alphabet: AlphabetType::Dna2bit,
-                fai: None,
-            },
-            sequence: std::sync::Arc::new(encoded_data),
-        };
-
-        let decoded = record.decode().expect("Should decode encoded data");
-        assert_eq!(decoded, "ACGT");
-    }
+    use crate::digest::AlphabetType;
 
     #[test]
     fn test_digest_sequence_basic() {

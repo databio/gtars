@@ -8,10 +8,11 @@
 //! 2-bit-encoded buffer that decodes bases on the fly ([`EncodedSeq`]), without the
 //! algorithm knowing the difference.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 
 use gtars_refget::digest::alphabet::lookup_alphabet;
-use gtars_refget::store::ReadonlyRefgetStore;
+use gtars_refget::store::{ReadonlyRefgetStore, StorageMode};
 
 use crate::models::VrsVersion;
 
@@ -138,34 +139,38 @@ pub enum RefViewError {
     /// The record exists but its bytes are not resident (not loaded).
     #[error("sequence not resident in store")]
     NotResident,
+    /// The store keeps compressed sequences, which cannot be read base by base.
+    #[error("VRS IDs need a store in Raw or Encoded mode, and this one is in Zstd mode")]
+    UnsupportedMode,
 }
 
 /// Build a [`RefView`] over a resident sequence's bytes.
 ///
-/// Whether the bytes are already-decoded (`len == length`) or 2-bit-packed
-/// (shorter) is decided by length — robust to storage mode and to the legacy
-/// mmap'd decoded-cache variant. The record must be resident (Full); load it
-/// first for on-disk stores.
+/// The store's mode says which form the bytes are in. The sequence must be
+/// loaded; load it first for on-disk stores.
 pub fn ref_view_for<'a>(
     store: &'a ReadonlyRefgetStore,
     raw_digest: &str,
 ) -> Result<RefView<'a>, RefViewError> {
+    let mode = store.storage_mode();
+    if mode == StorageMode::Zstd {
+        return Err(RefViewError::UnsupportedMode);
+    }
     let view = store
         .sequence_view(raw_digest)
         .ok_or(RefViewError::NotFound)?;
-    let length = view.length();
     let bytes = store.loaded_bytes(raw_digest).ok_or(RefViewError::NotResident)?;
     let alphabet = lookup_alphabet(&view.alphabet());
-    let bps = alphabet.bits_per_symbol;
-    let expected_encoded = length.saturating_mul(bps).div_ceil(8);
-    // ASCII (8 bps) is always raw. Otherwise the packed size is authoritative:
-    // a buffer matching expected_encoded is bit-packed even when that equals
-    // `length` for very short non-2-bit sequences (old `len==length` misread those).
-    let is_raw = bps == 8 || (bytes.len() == length && bytes.len() != expected_encoded);
-    Ok(if is_raw {
+    // The 8-bit alphabet is not packed, so its bytes are letters in either mode.
+    Ok(if mode == StorageMode::Raw || alphabet.bits_per_symbol == 8 {
         RefView::Decoded(bytes)
     } else {
-        RefView::Encoded(EncodedSeq { bytes, length, bits_per_symbol: bps, decoding_array: alphabet.decoding_array })
+        RefView::Encoded(EncodedSeq {
+            bytes,
+            length: view.length(),
+            bits_per_symbol: alphabet.bits_per_symbol,
+            decoding_array: alphabet.decoding_array,
+        })
     })
 }
 
@@ -288,6 +293,37 @@ impl RefSeq for StoreRefSeq<'_> {
             Some(bases) => out.extend_from_slice(&bases),
             None => out.resize(out.len() + (end - start), b'N'),
         }
+    }
+}
+
+/// Reads the bases of another view as uppercase, which is how the FASTA import
+/// stores them. A caller's own sequence may be soft-masked; uppercasing each base
+/// as it is read avoids copying a whole chromosome to change its case.
+struct Uppercase<'a, R: ?Sized>(&'a R);
+
+impl<R: RefSeq + ?Sized> RefSeq for Uppercase<'_, R> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    #[inline]
+    fn base_at(&self, i: usize) -> u8 {
+        self.0.base_at(i).to_ascii_uppercase()
+    }
+    #[inline]
+    fn extend_range(&self, start: usize, end: usize, out: &mut Vec<u8>) {
+        let from = out.len();
+        self.0.extend_range(start, end, out);
+        out[from..].make_ascii_uppercase();
+    }
+}
+
+/// `bases` in uppercase, copied only if a letter has to change.
+fn uppercase(bases: &[u8]) -> Cow<'_, [u8]> {
+    if bases.iter().any(u8::is_ascii_lowercase) {
+        Cow::Owned(bases.to_ascii_uppercase())
+    } else {
+        Cow::Borrowed(bases)
     }
 }
 
@@ -517,6 +553,9 @@ impl std::error::Error for NormalizeError {}
 ///
 /// A reference allele (ref == alt) keeps its input location.
 ///
+/// Letter case carries no meaning: the sequence and both alleles are read as
+/// uppercase, and so is the returned allele.
+///
 /// # Arguments
 /// * `sequence` - Full reference chromosome sequence as bytes
 /// * `start` - 0-based interbase start position of the variant
@@ -546,6 +585,7 @@ pub fn normalize_ref<R: RefSeq + ?Sized>(
     ref_allele: &[u8],
     alt_allele: &[u8],
 ) -> Result<NormalizedAllele, NormalizeError> {
+    let sequence = &Uppercase(sequence);
     let seq_len = sequence.len();
     let s_usize = usize::try_from(start).map_err(|_| NormalizeError::StartOutOfBounds {
         start,
@@ -571,7 +611,7 @@ pub fn normalize_ref<R: RefSeq + ?Sized>(
     // (insertion) loops zero times and is correctly accepted.
     for (k, &rb) in ref_allele.iter().enumerate() {
         let actual = sequence.base_at(s_usize + k);
-        if rb.to_ascii_uppercase() != actual.to_ascii_uppercase() {
+        if rb.to_ascii_uppercase() != actual {
             let mut actual_ref = Vec::with_capacity(ref_allele.len());
             sequence.extend_range(s_usize, e, &mut actual_ref);
             return Err(NormalizeError::RefMismatch {
@@ -581,6 +621,9 @@ pub fn normalize_ref<R: RefSeq + ?Sized>(
             });
         }
     }
+
+    let ref_allele = &*uppercase(ref_allele);
+    let alt_allele = &*uppercase(alt_allele);
 
     // Step 1: Trim common prefix
     let alleles_for_trim: Vec<&[u8]> = vec![ref_allele, alt_allele];
@@ -794,7 +837,7 @@ mod tests {
         let result = normalize(seq, 2, b"g", b"t").unwrap();
         assert_eq!(result.start, 2);
         assert_eq!(result.end, 3);
-        assert_eq!(result.allele, b"t");
+        assert_eq!(result.allele, b"T");
     }
 
     #[test]

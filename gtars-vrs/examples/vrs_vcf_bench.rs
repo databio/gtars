@@ -110,19 +110,24 @@ fn main() -> Result<()> {
     let sink = |r: gtars_vrs::VrsResult| {
         let _ = writeln!(vw, "{}\t{}\t{}\t{}\t{}", r.chrom, r.pos, r.ref_allele, r.alt_allele, r.vrs_id);
     };
-    let (label, n) = match mode {
-        "serial" => ("vcf_serial", compute_vrs_ids_streaming_readonly(&readonly, &name_to_digest, vcf_path, VrsVersion::default(), sink)?),
+    // Skip the lines on chromosomes that were not selected.
+    let (label, summary) = match mode {
+        "serial" => ("vcf_serial", compute_vrs_ids_streaming_readonly(&readonly, &name_to_digest, vcf_path, VrsVersion::default(), true, sink)?),
         "bgzf" => (
             "vcf_bgzf_parallel",
-            compute_vrs_ids_parallel_bgzf_encoded_with_sink(&readonly, &name_to_digest, vcf_path, workers, VrsVersion::default(), sink)?,
+            compute_vrs_ids_parallel_bgzf_encoded_with_sink(&readonly, &name_to_digest, vcf_path, workers, VrsVersion::default(), true, sink)?,
         ),
         "encoded" => (
             "vcf_reader_parallel",
-            compute_vrs_ids_parallel_encoded(&readonly, &name_to_digest, vcf_path, workers, VrsVersion::default(), sink)?,
+            compute_vrs_ids_parallel_encoded(&readonly, &name_to_digest, vcf_path, workers, VrsVersion::default(), true, sink)?,
         ),
         other => bail!("unknown mode {other:?}"),
     };
     let t_compute = t2.elapsed();
+    let n = summary.results;
+    if summary.skipped.total() > 0 {
+        eprintln!("[{label}] {}", summary.skipped);
+    }
     vw.flush()?;
 
     let (open_s, preload_s, compute_s) = (t_open.as_secs_f64(), t_preload.as_secs_f64(), t_compute.as_secs_f64());

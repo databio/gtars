@@ -30,7 +30,7 @@ gtars is organized as a workspace of independent Rust crates, each providing spe
 
 - **[gtars-refget](refget.md)** - GA4GH refget protocol implementation
 - **[gtars-bbcache](bbcache.md)** - BED file caching for bedbase.org
-- **gtars-vrs** - GA4GH VRS (Variation Representation Specification) allele digest computation
+- **[gtars-vrs](vrs.md)** - GA4GH VRS (Variation Representation Specification) IDs for variants
 
 ## Language Bindings
 

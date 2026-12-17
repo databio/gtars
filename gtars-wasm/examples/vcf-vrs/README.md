@@ -101,8 +101,9 @@ genome** — HGVS reuses the loaded chromosomes rather than rebuilding a store p
 - **Whole-file VCF in memory.** The dropped VCF is decoded to one string and run
   in a single `vcf_to_vrs_ids` call; progress still streams out per result batch.
   Streaming-parse of truly huge files is a future refinement.
-- **A normalization error aborts the run.** Per-row error collection (skip-and-
-  report) is noted in the plan but not yet implemented.
+- **Bad lines are skipped and counted.** The example passes `skip_bad_lines`, so a
+  line whose REF does not match the genome, for example, is left out, and the
+  browser console gets one warning with the counts.
 
 ## Browser-support caveats
 

@@ -472,7 +472,7 @@ impl ReadonlyRefgetStore {
         let key = self.aliases.resolve_sequence(namespace, alias)
             .ok_or_else(|| anyhow::anyhow!("Sequence alias not found: {}/{}", namespace, alias))?;
         self.get_sequence(key_to_digest_string(&key))
-            .map_err(|_| anyhow::anyhow!("Sequence not found for alias {}/{}", namespace, alias))
+            .with_context(|| format!("reading the sequence for alias {}/{}", namespace, alias))
     }
 
     /// Reverse lookup: find all aliases pointing to this sequence digest.

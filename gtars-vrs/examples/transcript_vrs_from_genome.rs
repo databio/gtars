@@ -45,7 +45,7 @@ fn main() {
     let chrom_key = chrom_record.metadata().sha512t24u.clone(); // base64url, no prefix
 
     let mut store = RefgetStore::in_memory();
-    store.disable_encoding(); // Raw mode: substrings come back as literal ASCII bases
+    store.disable_encoding().unwrap(); // Raw mode: substrings come back as literal ASCII bases
     store.add_sequence_record(chrom_record, true).unwrap();
     let store = store.into_readonly();
 

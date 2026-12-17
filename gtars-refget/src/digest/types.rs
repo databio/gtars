@@ -51,7 +51,10 @@ pub struct FaiMetadata {
 }
 
 /// A representation of a single sequence that includes metadata and optionally data.
-/// Combines sequence metadata with optional raw/encoded data.
+///
+/// The data is always the plain letters of the sequence, one byte per letter,
+/// never packed or compressed bytes. Only a store keeps sequences in another
+/// form, and it converts them on the way in and out.
 ///
 /// This enum has two variants:
 /// - `Stub`: Contains only metadata, no sequence data loaded
@@ -60,9 +63,9 @@ pub struct FaiMetadata {
 pub enum SequenceRecord {
     /// A sequence record with only metadata, no sequence data
     Stub(SequenceMetadata),
-    /// A sequence record with both metadata and sequence data.
+    /// A sequence record with both metadata and the sequence's letters.
     ///
-    /// The sequence bytes are held in an `Arc` so that streaming readers
+    /// The letters are held in an `Arc` so that streaming readers
     /// (see `ReadonlyRefgetStore::stream_sequence`) can share ownership
     /// without cloning the underlying buffer. This preserves the O(1)
     /// memory claim of `stream_sequence` for in-memory records.
@@ -81,7 +84,8 @@ impl SequenceRecord {
         }
     }
 
-    /// Get sequence data if present
+    /// The letters of this sequence, one byte each, or `None` if only
+    /// metadata is loaded.
     pub fn sequence(&self) -> Option<&[u8]> {
         match self {
             SequenceRecord::Stub(_) => None,
@@ -109,7 +113,8 @@ impl SequenceRecord {
         }
     }
 
-    /// Load data into a Stub/Full record, converting to Full (takes ownership).
+    /// Load the sequence's letters into a Stub/Full record, converting to Full
+    /// (takes ownership).
     pub fn with_data(self, sequence: Vec<u8>) -> Self {
         let metadata = match self {
             SequenceRecord::Stub(m) => m,
@@ -121,7 +126,7 @@ impl SequenceRecord {
         }
     }
 
-    /// Load data into a Stub record in-place, converting it to Full.
+    /// Load the sequence's letters into a Stub record in-place, converting it to Full.
     /// If already Full, replaces the existing sequence data.
     pub fn load_data(&mut self, sequence: Vec<u8>) {
         match self {
@@ -141,40 +146,9 @@ impl SequenceRecord {
         }
     }
 
-    /// Decodes the sequence data to a string.
-    ///
-    /// This method attempts to decode the sequence data stored in this record.
-    /// It handles both raw (uncompressed UTF-8) and encoded (bit-packed) data.
-    /// The decoding strategy depends on the alphabet type:
-    /// - For ASCII alphabet: data is already in raw form, just convert to string
-    /// - For other alphabets: attempt encoded decoding first, fall back to raw
-    ///
-    /// # Returns
-    ///
-    /// * `Some(String)` - The decoded sequence if data is loaded
-    /// * `None` - If no data is loaded in this record
+    /// The letters of this sequence, or `None` if only metadata is loaded.
     pub fn decode(&self) -> Option<String> {
-        use super::alphabet::lookup_alphabet;
-        use super::encoder::decode_substring_from_bytes;
-
-        let (metadata, data): (&SequenceMetadata, &[u8]) = match self {
-            SequenceRecord::Stub(_) => return None,
-            SequenceRecord::Full { metadata, sequence } => (metadata, sequence.as_slice()),
-        };
-
-        // For ASCII alphabet (8 bits per symbol), the data is always stored raw
-        if metadata.alphabet == AlphabetType::Ascii {
-            return String::from_utf8(data.to_vec()).ok();
-        }
-
-        let alphabet = lookup_alphabet(&metadata.alphabet);
-        let bps = alphabet.bits_per_symbol;
-        let expected_encoded = metadata.length.saturating_mul(bps).div_ceil(8);
-        if data.len() == metadata.length && data.len() != expected_encoded {
-            if let Ok(raw_string) = String::from_utf8(data.to_vec()) { return Some(raw_string); }
-        }
-        let decoded_bytes = decode_substring_from_bytes(&data[..], 0, metadata.length, alphabet);
-        String::from_utf8(decoded_bytes).ok()
+        String::from_utf8(self.sequence()?.to_vec()).ok()
     }
 }
 
