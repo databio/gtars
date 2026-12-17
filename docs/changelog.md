@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add a reader and a VCF encoder for rgvcf, a compact binary format for the positions and alleles of a VCF, tied to a refget sequence collection. `gtars-rgvcf/SPEC.md` describes format version 2.
 - Format version 2 (breaking): records are in compressed pages with an index, so a region can be read without reading its whole chromosome, and damage is an error. Every allele pair is kept as the VCF wrote it, and a digest names the set of sites. Version 1 files are refused; encode their VCF again.
 - `RgvcfReader` reads from any `ByteSource`, such as a remote file, and not only from a memory map. Use `read_window`, `read_pages`, `for_each_record`, `for_each_pos` and `index` in place of `iter_chrom`, `iter_chrom_slice`, `scan_breakpoints`, `mmap_slice` and `sidecar_entry_offsets`.
-- `encode_vcf` takes `EncodeOptions` with the zstd level and the number of threads. It matches `MT` with `chrM` when both are the same sequence (UCSC's hg19 `chrM` is not), and `EncodeStats` names the chromosomes that are not in the collection.
+- `encode_vcf` takes `EncodeOptions` with the zstd level and the number of threads, and `EncodeStats` names the chromosomes that are not in the collection. A VCF's chromosome is found in the collection by its exact name only: no `chr` is added or removed, and `MT` is not `chrM`. A mitochondrion whose `##contig` length is not the collection's is not matched, because UCSC's hg19 `chrM` is another sequence than GRCh38's.
 - Add the features `mmap` and `encode`, both on by default
 
 ### RefgetStore (`gtars-refget`)

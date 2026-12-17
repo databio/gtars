@@ -214,43 +214,25 @@ const RCRS: (&str, u64) = ("k3grVkjY-hoWcCUojHw6VU6GE3MZ8Sct", 16_569);
 /// The older one that UCSC's hg19 calls `chrM` (NC_001807.4).
 const HG19_CHRM: (&str, u64) = ("0OuoW5TtYDY1wRpMuLRWJbm53fqreyy5", 16_571);
 
-/// Find a VCF's chromosome among the genome's names: the same name, or the name
-/// with `chr` added or removed. Returns the genome's name and its digest.
-/// `length` is what the VCF's header gives for it (see [`contig_length`]).
+/// Find a VCF's chromosome among the genome's names. The name must be one of
+/// them exactly: no `chr` is added or removed, and `MT` is not `chrM`. Returns
+/// the genome's name and its digest. `length` is what the VCF's header gives
+/// for it (see [`contig_length`]).
 ///
-/// `MT` and `chrM` are also matched, but only when both sides are known to be
-/// the same sequence, because `chrM` names another one in UCSC's hg19 and an
-/// SNV's REF is not stored: a wrong match would give wrong bases without a
-/// word. So the genome's must be NC_012920.1 by digest, and a VCF that says
-/// `chrM` must give its length. A length that contradicts the genome's
-/// mitochondrion is never matched, whatever the names.
+/// One check can refuse an exact name: `chrM` is NC_012920.1 in GRCh38 but
+/// NC_001807.4 in UCSC's hg19, and an SNV's REF is not stored, so taking one
+/// for the other would give wrong bases without a word. When the genome's
+/// sequence is one of the two by digest, a `length` that is not its length is
+/// not matched.
 pub fn resolve_chrom<'a>(
     chrom: &str,
     length: Option<u64>,
     name_to_digest: &'a HashMap<String, String>,
 ) -> Option<(&'a str, &'a str)> {
-    let (bare, other) = match chrom.strip_prefix("chr") {
-        Some(bare) => (bare, bare.to_owned()),
-        None => (chrom, format!("chr{chrom}")),
-    };
-    let find = |names: &[&str]| {
-        names
-            .iter()
-            .find_map(|&name| name_to_digest.get_key_value(name))
-            .map(|(name, digest)| (name.as_str(), digest.as_str()))
-    };
-    let raw = |digest: &'a str| digest.strip_prefix("SQ.").unwrap_or(digest);
-
-    let found = find(&[chrom, &other]).or_else(|| {
-        let names = match bare {
-            "MT" if length.is_none_or(|n| n == RCRS.1) => ["chrM", "M"],
-            "M" if length == Some(RCRS.1) => ["MT", "chrMT"],
-            _ => return None,
-        };
-        find(&names).filter(|(_, digest)| raw(digest) == RCRS.0)
-    })?;
-    let contradicts = |(digest, n)| raw(found.1) == digest && length.is_some_and(|l| l != n);
-    (!contradicts(RCRS) && !contradicts(HG19_CHRM)).then_some(found)
+    let (name, digest) = name_to_digest.get_key_value(chrom)?;
+    let raw = digest.strip_prefix("SQ.").unwrap_or(digest);
+    let contradicts = |(d, n)| raw == d && length.is_some_and(|l| l != n);
+    (!contradicts(RCRS) && !contradicts(HG19_CHRM)).then_some((name.as_str(), digest.as_str()))
 }
 
 /// Name and length from a `##contig=<ID=...,length=...>` header line.

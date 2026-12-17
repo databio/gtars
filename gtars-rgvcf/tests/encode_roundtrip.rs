@@ -83,7 +83,7 @@ const SMALL: &str = "##fileformat=VCFv4.2\n\
     chr1\t5\t.\tA\tG\t.\t.\t.\n\
     chr1\t12\t.\tT\tG,A,<DEL>\t.\t.\t.\n\
     chr1\t300\t.\tg\tt\t.\t.\t.\r\n\
-    21\t9\t.\tC\tG]chrUn_a:7]\t.\t.\t.\n\
+    chr21\t9\t.\tC\tG]chrUn_a:7]\t.\t.\t.\n\
     chrUn\t7\t.\tA\tC\n\
     chrUn\t8\t.\tA\tC\n";
 
@@ -112,7 +112,7 @@ fn every_pair_comes_back_as_written() {
         rows(&[(7, "A", "C"), (8, "A", "C")])
     );
     let chroms = reader.chromosomes();
-    assert_eq!(chroms[1].name, "21");
+    assert_eq!(chroms[1].name, "chr21");
     assert_eq!(chroms[1].seq_digest, CHR21);
     assert!(chroms[1].is_resolved() && !chroms[2].is_resolved());
     assert_eq!(chroms[0].variant_count, 8);
@@ -295,31 +295,43 @@ fn identity_digest_matches_qtlstore() {
         let reader = RgvcfReader::from_source(bytes).unwrap();
         assert_eq!(reader.identity_digest(), want);
     }
-    // No digest for a sequence that the collection lacks, or that has two
-    // names in the VCF.
+    // No digest for a sequence that the collection lacks, or that two
+    // chromosomes of the VCF name.
     assert_eq!(identity(&format!("{spec}chrUn\t1\t.\tA\tC\n")), None);
-    assert_eq!(identity(&format!("{spec}1\t1\t.\tA\tC\n")), None);
+    let twice = HashMap::from([
+        ("chr1".to_string(), CHR1.to_string()),
+        ("1".to_string(), CHR1.to_string()),
+    ]);
+    let vcf = format!("{spec}1\t1\t.\tA\tC\n");
+    let options = EncodeOptions::default();
+    let stats = encode_vcf_from_reader(vcf.as_bytes(), COLLECTION, &twice, Vec::new(), &options);
+    assert_eq!(stats.unwrap().identity_digest, None);
 }
 
+/// A VCF's chromosome is the genome's only under the genome's own name:
+/// `1` is not `chr1`, and `MT` is not `chrM`.
 #[test]
-fn chromosome_names_match_across_styles() {
+fn chromosome_names_must_match_exactly() {
     let genome = |names: &[&str]| -> HashMap<String, String> {
         names
             .iter()
             .map(|n| (n.to_string(), format!("of {n}")))
             .collect()
     };
-    let ucsc = genome(&["chr1", "chrM", "chrUn_KI270302v1"]);
-    let ensembl = genome(&["1", "MT", "KI270302.1"]);
+    let ucsc = genome(&["chr1", "chr22", "chrM", "chrUn_KI270302v1"]);
+    let ensembl = genome(&["1", "22", "MT", "KI270302.1"]);
     for (vcf, in_ucsc, in_ensembl) in [
-        ("chr1", Some("chr1"), Some("1")),
-        ("1", Some("chr1"), Some("1")),
+        ("chr1", Some("chr1"), None),
+        ("1", None, Some("1")),
+        ("chr22", Some("chr22"), None),
+        ("22", None, Some("22")),
         ("chrM", Some("chrM"), None),
-        ("chrMT", None, Some("MT")),
-        ("M", Some("chrM"), None),
         ("MT", None, Some("MT")),
+        ("M", None, None),
+        ("chrMT", None, None),
         ("chr2", None, None),
         ("KI270302.1", None, Some("KI270302.1")),
+        ("NC_000022.11", None, None),
     ] {
         let found = |genome| {
             resolve_chrom(vcf, None, genome).map(|(name, digest)| {
@@ -330,15 +342,14 @@ fn chromosome_names_match_across_styles() {
         assert_eq!(found(&ucsc), in_ucsc, "{vcf}");
         assert_eq!(found(&ensembl), in_ensembl, "{vcf}");
     }
-    // The name as written comes first.
-    let both = genome(&["chrM", "MT"]);
-    assert_eq!(resolve_chrom("MT", None, &both).unwrap().0, "MT");
 
+    // A VCF that says `MT` on a genome that says `chrM` is not in it.
     let (stats, bytes) = encode("MT\t73\t.\tA\tG\n").unwrap();
     let reader = RgvcfReader::from_source(bytes).unwrap();
     assert_eq!(reader.chromosomes()[0].name, "MT");
-    assert_eq!(reader.chromosomes()[0].seq_digest, CHRM);
-    assert!(stats.unresolved.is_empty() && stats.identity_digest.is_some());
+    assert!(!reader.chromosomes()[0].is_resolved());
+    assert_eq!(stats.unresolved, ["MT"]);
+    assert_eq!(stats.identity_digest, None);
 }
 
 /// `chrM` is NC_012920.1 in GRCh38 and NC_001807.4 in UCSC's hg19. Taking one
@@ -352,14 +363,13 @@ fn the_two_mitochondria_are_kept_apart() {
     let hg19 = genome("chrM", OLD);
     let (new, old) = (Some(16_569), Some(16_571));
     for (vcf, length, genome, matches) in [
-        ("MT", None, &hg38, true),
-        ("MT", new, &hg38, true),
-        ("MT", None, &hg19, false),
-        ("MT", new, &hg19, false),
-        ("chrM", new, &grch37, true),
-        ("chrM", old, &grch37, false),
-        ("chrM", None, &grch37, false),
+        ("MT", None, &grch37, true),
+        ("MT", new, &grch37, true),
+        ("MT", old, &grch37, false),
+        ("MT", new, &hg38, false),
+        ("chrM", new, &grch37, false),
         ("chrM", None, &hg38, true),
+        ("chrM", new, &hg38, true),
         ("chrM", old, &hg38, false),
         ("chrM", None, &hg19, true),
         ("chrM", old, &hg19, true),
