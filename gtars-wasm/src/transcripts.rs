@@ -191,8 +191,7 @@ mod tests {
         out
     }
 
-    // Forward-strand synthetic contig; "chr"-prefixed so the bridge treats the
-    // name as an accession. 80 bases of ACGT repeats.
+    // Forward-strand synthetic contig, 80 bases of ACGT repeats.
     const CHR_F_NAME: &str = "chrF";
     const CHR_F_BASES: &str =
         "ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT";

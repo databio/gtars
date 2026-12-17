@@ -38,9 +38,6 @@ pub enum ProviderError {
     #[error("Transcript not found: {0}")]
     TranscriptNotFound(String),
 
-    #[error("No MANE Select transcript for gene: {0}")]
-    NoManeTranscript(String),
-
     #[error("Invalid coordinate: {0}")]
     InvalidCoordinate(String),
 
@@ -68,6 +65,10 @@ pub trait TranscriptProvider {
     fn n_to_genomic(&self, accession: &str, n_pos: u64) -> Result<SequenceLocation, ProviderError>;
 
     /// Get the chromosome refget accession for a transcript.
+    ///
+    /// For a name that is not one of its transcripts this must return
+    /// [`ProviderError::TranscriptNotFound`]: the HGVS bridge then looks the name
+    /// up as a gene symbol.
     fn get_chrom_accession(&self, accession: &str) -> Result<String, ProviderError>;
 
     /// Get transcript strand (+1 or -1).

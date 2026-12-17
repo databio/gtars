@@ -32,8 +32,9 @@ fn serial_results(
     vcf: &str,
 ) -> Vec<VrsResult> {
     let mut out = Vec::new();
-    let n = compute_vrs_ids_streaming_readonly(store, n2d, vcf, VrsVersion::V2_0, |r| out.push(r)).unwrap();
-    assert_eq!(n, out.len());
+    let n = compute_vrs_ids_streaming_readonly(store, n2d, vcf, VrsVersion::V2_0, true, |r| out.push(r)).unwrap();
+    assert_eq!(n.results, out.len());
+    assert_eq!(n.skipped.unknown_chromosome, 1);
     out
 }
 
@@ -44,8 +45,9 @@ fn parallel_results(
     threads: usize,
 ) -> Vec<VrsResult> {
     let mut out = Vec::new();
-    let n = compute_vrs_ids_parallel_encoded(store, n2d, vcf, threads, VrsVersion::V2_0, |r| out.push(r)).unwrap();
-    assert_eq!(n, out.len());
+    let n = compute_vrs_ids_parallel_encoded(store, n2d, vcf, threads, VrsVersion::V2_0, true, |r| out.push(r)).unwrap();
+    assert_eq!(n.results, out.len());
+    assert_eq!(n.skipped.unknown_chromosome, 1);
     out
 }
 
@@ -57,9 +59,10 @@ fn bgzf_results(
 ) -> Vec<VrsResult> {
     let mut out = Vec::new();
     let n =
-        compute_vrs_ids_parallel_bgzf_encoded_with_sink(store, n2d, vcf, workers, VrsVersion::V2_0, |r| out.push(r))
+        compute_vrs_ids_parallel_bgzf_encoded_with_sink(store, n2d, vcf, workers, VrsVersion::V2_0, true, |r| out.push(r))
             .unwrap();
-    assert_eq!(n, out.len());
+    assert_eq!(n.results, out.len());
+    assert_eq!(n.skipped.unknown_chromosome, 1);
     out
 }
 
@@ -218,6 +221,7 @@ fn fix3_ref_past_end_returns_err_both_paths() {
         &name_to_digest,
         vcf_path.to_str().unwrap(),
         VrsVersion::V2_0,
+        false,
         |_| {},
     );
     assert!(
@@ -240,6 +244,7 @@ fn fix3_ref_past_end_returns_err_both_paths() {
         vcf_path.to_str().unwrap(),
         2,
         VrsVersion::V2_0,
+        false,
         |_| {},
     );
     assert!(
@@ -323,6 +328,7 @@ fn bgzf_parallel_rejects_plain_gzip() {
         &fx.vcf,
         4,
         VrsVersion::V2_0,
+        false,
         |_| {},
     );
     assert!(
@@ -381,6 +387,7 @@ fn bgzf_parallel_ref_past_end_returns_err() {
         vcf_bgz.to_str().unwrap(),
         2,
         VrsVersion::V2_0,
+        false,
         |_| {},
     );
     assert!(

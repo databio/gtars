@@ -21,6 +21,25 @@ For a large VCF, `store.compute_vrs_ids_parallel(genome, "variants.vcf", "ids.ts
 uses several threads and writes a table. `row["pos"]` counts from 0, one less than
 the position in the VCF.
 
+Letter case does not matter, so `T>g` and `T>G` get the same ID. An ALT that is not a
+sequence (`<DEL>`, `*`, `.`, or a breakend such as `T]chr2:5]`) has no VRS ID and gives no
+row.
+
+### Lines gtars cannot use
+
+gtars stops with an error when a line has a chromosome the genome does not have, cannot be
+parsed, or has a REF that differs from the genome:
+
+```
+VCF line 12: chromosome "1" is not in this genome
+```
+
+It does not try to match `1` to `chr1`: rename the chromosomes in the VCF, or load a genome
+that uses the same names. To leave such lines out instead, pass `skip_bad_lines=True` to
+either call. You get one warning that says how many lines were skipped for each reason.
+
+### The genome must be the same
+
 Use the exact genome you want to match. Some GRCh38 downloads mask regions or replace
 rare letters with `N`, which changes the ID of every variant on those chromosomes.
 
@@ -43,6 +62,11 @@ store.compute_vrs_ids(genome, "variants.vcf", vrs_version="1.3")
 `gtars.vrs.hgvs.hgvs_to_vrs_id` computes an ID from an HGVS name and takes
 `vrs_version` too.
 
+The part before the colon is looked up, never guessed. For `g.` it must be a chromosome
+name of the genome you use. For `c.` and `n.` it is a transcript in your transcript file,
+or else a gene symbol, which stands for the gene's MANE Select transcript. A name that is
+neither raises an error.
+
 ## One variant at a time
 
 `vrs_id` only hashes what it is given. Normalize the variant first, or an insertion or
@@ -57,7 +81,8 @@ n = normalize_allele(bases, 99, "G", "GA")   # position counts from 0
 vrs_id(f"SQ.{chrom}", n["start"], n["end"], n["allele"], n["repeat_subunit_length"])
 ```
 
-These two functions cover VRS 2.x only.
+These two functions cover VRS 2.x only. `vrs_id` needs the `SQ.` in front of the
+sequence digest and raises an error without it.
 
 ## IDs from gtars 0.12.0 and earlier
 

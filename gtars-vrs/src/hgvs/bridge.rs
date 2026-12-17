@@ -73,6 +73,8 @@ pub enum BridgeError {
     },
     #[error("chromosome accession {0} not found in collection")]
     UnknownChrom(String),
+    #[error("{0:?} is neither a transcript nor a gene symbol with a MANE Select transcript in the transcript data")]
+    UnknownTranscript(String),
     #[error("coordinate {pos} out of bounds for {accession} (len={seq_len})")]
     OutOfBounds {
         accession: String,
@@ -170,7 +172,8 @@ pub fn hgvs_to_allele(
 ) -> Result<Bridged<Allele>, BridgeError> {
     let name_to_digest =
         crate::vcf::build_name_to_digest(refget, collection_digest).map_err(BridgeError::Refget)?;
-    let chrom_name = resolve_chrom_for_variant(variant, provider, &name_to_digest)?;
+    let ResolvedName { accession, chrom_name } =
+        resolve_name(variant, provider, &name_to_digest)?;
     let raw_digest = name_to_digest
         .get(&chrom_name)
         .ok_or_else(|| BridgeError::UnknownChrom(chrom_name.clone()))?
@@ -178,7 +181,7 @@ pub fn hgvs_to_allele(
     ensure_sequence_known(refget, &raw_digest)?;
     let seq = store_ref_seq(refget, &raw_digest, &chrom_name)?;
     let mut warnings = Vec::new();
-    let parts = checked(&seq, build_allele_parts(variant, provider, &chrom_name, &raw_digest, &seq, &mut warnings))?;
+    let parts = checked(&seq, build_allele_parts(variant, &accession, provider, &chrom_name, &raw_digest, &seq, &mut warnings))?;
     Ok(Bridged { value: parts.allele, warnings })
 }
 
@@ -198,7 +201,8 @@ pub fn hgvs_str_to_vrs_id(
     let variant = parse(s)?;
     let name_to_digest =
         crate::vcf::build_name_to_digest(refget, collection_digest).map_err(BridgeError::Refget)?;
-    let chrom_name = resolve_chrom_for_variant(&variant, provider, &name_to_digest)?;
+    let ResolvedName { accession, chrom_name } =
+        resolve_name(&variant, provider, &name_to_digest)?;
     let raw_digest = name_to_digest
         .get(&chrom_name)
         .ok_or_else(|| BridgeError::UnknownChrom(chrom_name.clone()))?
@@ -206,7 +210,7 @@ pub fn hgvs_str_to_vrs_id(
     ensure_sequence_known(refget, &raw_digest)?;
     let seq = store_ref_seq(refget, &raw_digest, &chrom_name)?;
     let mut warnings = Vec::new();
-    let parts = checked(&seq, build_allele_parts(&variant, provider, &chrom_name, &raw_digest, &seq, &mut warnings))?;
+    let parts = checked(&seq, build_allele_parts(&variant, &accession, provider, &chrom_name, &raw_digest, &seq, &mut warnings))?;
     let value = checked(&seq, finalize_vrs_id(&parts, &seq, version))?;
     Ok(Bridged { value, warnings })
 }
@@ -219,13 +223,13 @@ pub fn hgvs_to_allele_readonly(
     refget: &ReadonlyRefgetStore,
     name_to_digest: &HashMap<String, String>,
 ) -> Result<Bridged<Allele>, BridgeError> {
-    let chrom_name = resolve_chrom_for_variant(variant, provider, name_to_digest)?;
+    let ResolvedName { accession, chrom_name } = resolve_name(variant, provider, name_to_digest)?;
     let raw_digest = name_to_digest
         .get(&chrom_name)
         .ok_or_else(|| BridgeError::UnknownChrom(chrom_name.clone()))?;
     let seq = store_ref_seq(refget, raw_digest, &chrom_name)?;
     let mut warnings = Vec::new();
-    let parts = checked(&seq, build_allele_parts(variant, provider, &chrom_name, raw_digest, &seq, &mut warnings))?;
+    let parts = checked(&seq, build_allele_parts(variant, &accession, provider, &chrom_name, raw_digest, &seq, &mut warnings))?;
     Ok(Bridged { value: parts.allele, warnings })
 }
 
@@ -239,13 +243,13 @@ pub fn hgvs_str_to_vrs_id_readonly(
     version: VrsVersion,
 ) -> Result<Bridged<String>, BridgeError> {
     let variant = parse(s)?;
-    let chrom_name = resolve_chrom_for_variant(&variant, provider, name_to_digest)?;
+    let ResolvedName { accession, chrom_name } = resolve_name(&variant, provider, name_to_digest)?;
     let raw_digest = name_to_digest
         .get(&chrom_name)
         .ok_or_else(|| BridgeError::UnknownChrom(chrom_name.clone()))?;
     let seq = store_ref_seq(refget, raw_digest, &chrom_name)?;
     let mut warnings = Vec::new();
-    let parts = checked(&seq, build_allele_parts(&variant, provider, &chrom_name, raw_digest, &seq, &mut warnings))?;
+    let parts = checked(&seq, build_allele_parts(&variant, &accession, provider, &chrom_name, raw_digest, &seq, &mut warnings))?;
     let value = checked(&seq, finalize_vrs_id(&parts, &seq, version))?;
     Ok(Bridged { value, warnings })
 }
@@ -347,15 +351,7 @@ fn build_transcript_allele_parts(
         warnings.extend(std::iter::once(BridgeWarning::UncertainExpression));
     }
 
-    // Resolve gene-symbol accessions to a MANE transcript, exactly as the
-    // genome path does.
-    let accession = if looks_like_gene_symbol(variant.accession) {
-        tx_store
-            .gene_to_mane_accession(variant.accession)
-            .ok_or_else(|| ProviderError::NoManeTranscript(variant.accession.to_string()))?
-    } else {
-        variant.accession.to_string()
-    };
+    let (accession, _) = resolve_transcript(variant.accession, tx_store)?;
 
     let mapper = CoordinateMapper::new(tx_store);
 
@@ -395,7 +391,7 @@ fn build_transcript_allele_parts(
 
     // REF cross-check against the derived mRNA, transcript-oriented (NO revcomp).
     if let Some(parsed_ref) = edit_reference(&variant.posedit.edit)
-        && parsed_ref.as_bytes() != actual_ref.as_slice()
+        && !parsed_ref.as_bytes().eq_ignore_ascii_case(&actual_ref)
     {
         return Err(BridgeError::RefMismatch {
             accession: accession.clone(),
@@ -525,16 +521,16 @@ fn map_g_to_tx(
 #[cfg(feature = "transcripts")]
 fn compute_alt_transcript(edit: &Edit<'_>, actual_ref: &[u8]) -> Result<Vec<u8>, BridgeError> {
     match edit {
-        Edit::Sub { alternate, .. } => Ok(alternate.as_bytes().to_vec()),
+        Edit::Sub { alternate, .. } => Ok(alternate.as_bytes().to_ascii_uppercase()),
         Edit::Del { .. } => Ok(Vec::new()),
-        Edit::Ins { alternate } => Ok(alternate.as_bytes().to_vec()),
+        Edit::Ins { alternate } => Ok(alternate.as_bytes().to_ascii_uppercase()),
         Edit::Dup { .. } => {
             let mut v = Vec::with_capacity(actual_ref.len() * 2);
             v.extend_from_slice(actual_ref);
             v.extend_from_slice(actual_ref);
             Ok(v)
         }
-        Edit::DelIns { alternate, .. } => Ok(alternate.as_bytes().to_vec()),
+        Edit::DelIns { alternate, .. } => Ok(alternate.as_bytes().to_ascii_uppercase()),
         Edit::Identity => Ok(actual_ref.to_vec()),
         Edit::Inv { .. } => Err(BridgeError::UnsupportedEdit("inv")),
         Edit::Unknown => Err(BridgeError::UnsupportedEdit("unknown")),
@@ -578,47 +574,6 @@ struct AlleleParts {
     refget_accession: String,
 }
 
-/// True if the accession looks like a bare gene symbol (not an NCBI / chrom
-/// accession), for the gene-symbol → MANE resolution path.
-pub(crate) fn looks_like_gene_symbol(accession: &str) -> bool {
-    // Versioned accessions (NCBI/Ensembl/scaffold) always carry a version dot;
-    // none of those are gene symbols.
-    if accession.contains('.') {
-        return false;
-    }
-
-    // Exact mitochondrial chromosome name. (chrM / chrMT are covered by the
-    // "chr" prefix below; bare "MT" is the only mito alias the prefix misses.)
-    if accession == "MT" {
-        return false;
-    }
-
-    // Unambiguous accession prefixes: an underscore- or multi-letter-anchored
-    // namespace can never collide with an HGNC symbol.
-    const ACCESSION_PREFIXES: [&str; 11] = [
-        "NC_", "NM_", "NR_", "NG_", "NW_", "NT_", "XM_", "XR_", "ENST", "ENSG", "chr",
-    ];
-    if ACCESSION_PREFIXES
-        .iter()
-        .any(|p| accession.starts_with(p))
-    {
-        return false;
-    }
-
-    // Unplaced-scaffold accessions GL000220 / KI270728 are "GL"/"KI" followed by
-    // a digit. Real gene symbols (GLI1, KIT, KIF5B) put a LETTER after GL/KI, so
-    // only block the digit-after-prefix scaffold shape.
-    for scaffold_prefix in ["GL", "KI"] {
-        if let Some(rest) = accession.strip_prefix(scaffold_prefix) {
-            if rest.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-                return false;
-            }
-        }
-    }
-
-    true
-}
-
 /// Standard A/T/C/G/N reverse complement. Errors on any other byte.
 fn revcomp(bytes: &[u8]) -> Result<Vec<u8>, BridgeError> {
     let mut out = Vec::with_capacity(bytes.len());
@@ -641,60 +596,74 @@ fn revcomp(bytes: &[u8]) -> Result<Vec<u8>, BridgeError> {
     Ok(out)
 }
 
+/// An HGVS allele in genomic orientation, and in uppercase whichever case it was
+/// written in.
 fn revcomp_if_neg(bytes: &[u8], strand: i8) -> Result<Vec<u8>, BridgeError> {
-    if strand < 0 { revcomp(bytes) } else { Ok(bytes.to_vec()) }
+    let bytes = bytes.to_ascii_uppercase();
+    if strand < 0 { revcomp(&bytes) } else { Ok(bytes) }
 }
 
-/// Resolve the chrom-side refget-name (key into `name_to_digest`) for a
-/// variant.
-///
-/// For `g.` variants whose accession is itself a chromosome accession,
-/// the accession is returned unchanged (after MANE fallback for gene
-/// symbols). For `c.`/`n.` variants, asks the provider for the
-/// chromosome's refget accession (`SQ.<digest>`) and matches it back to
-/// a name in `name_to_digest`.
-fn resolve_chrom_for_variant(
+/// What the name before the colon of an HGVS variant stands for.
+struct ResolvedName {
+    /// The chromosome name for `g.`, the transcript accession for `c.`/`n.`.
+    accession: String,
+    /// The chromosome it is on, as a key into `name_to_digest`.
+    chrom_name: String,
+}
+
+/// Look up the name before the colon: for `g.` a chromosome of the collection, for
+/// `c.`/`n.` a transcript or a gene symbol ([`resolve_transcript`]). The reference
+/// type says which kind of name it is, so its spelling never has to.
+fn resolve_name(
     variant: &HgvsVariant<'_>,
     provider: &dyn TranscriptProvider,
     name_to_digest: &HashMap<String, String>,
-) -> Result<String, BridgeError> {
-    let accession = if looks_like_gene_symbol(variant.accession) {
-        provider
-            .gene_to_mane_accession(variant.accession)
-            .ok_or_else(|| ProviderError::NoManeTranscript(variant.accession.to_string()))?
-    } else {
-        variant.accession.to_string()
-    };
-
+) -> Result<ResolvedName, BridgeError> {
     match variant.reference_type {
         ReferenceType::G => {
-            if name_to_digest.contains_key(&accession) {
-                Ok(accession)
+            let name = variant.accession.to_string();
+            if name_to_digest.contains_key(&name) {
+                Ok(ResolvedName { accession: name.clone(), chrom_name: name })
             } else {
-                Err(BridgeError::UnknownChrom(accession))
+                Err(BridgeError::UnknownChrom(name))
             }
         }
         ReferenceType::C | ReferenceType::N => {
-            let sq = provider.get_chrom_accession(&accession)?;
+            let (accession, sq) = resolve_transcript(variant.accession, provider)?;
             let raw = sq.strip_prefix("SQ.").unwrap_or(&sq);
-            // Find the collection name whose digest matches.
-            for (name, digest) in name_to_digest.iter() {
-                if digest == raw {
-                    return Ok(name.clone());
-                }
-            }
-            // Fall back to direct key lookups (in case caller registered
-            // collection by SQ.* form).
-            if name_to_digest.contains_key(&sq) {
-                Ok(sq)
-            } else if name_to_digest.contains_key(raw) {
-                Ok(raw.to_string())
-            } else {
-                Err(BridgeError::UnknownChrom(sq))
-            }
+            // Find the collection name whose digest matches, or fall back to
+            // direct key lookups (in case the caller registered the collection
+            // by SQ.* form).
+            let by_digest = name_to_digest.iter().find(|(_, digest)| *digest == raw);
+            let chrom_name = match by_digest {
+                Some((name, _)) => name.clone(),
+                None if name_to_digest.contains_key(&sq) => sq,
+                None if name_to_digest.contains_key(raw) => raw.to_string(),
+                None => return Err(BridgeError::UnknownChrom(sq)),
+            };
+            Ok(ResolvedName { accession, chrom_name })
         }
         rt => Err(BridgeError::UnsupportedReferenceType(rt)),
     }
+}
+
+/// Look up the name of a `c.`/`n.` variant: first as a transcript accession, then
+/// as a gene symbol, which stands for its MANE Select transcript. Returns the
+/// transcript's accession and that of its chromosome (`SQ.<digest>`).
+fn resolve_transcript(
+    name: &str,
+    provider: &dyn TranscriptProvider,
+) -> Result<(String, String), BridgeError> {
+    match provider.get_chrom_accession(name) {
+        Ok(chrom) => return Ok((name.to_string(), chrom)),
+        Err(ProviderError::TranscriptNotFound(_)) => {}
+        Err(e) => return Err(e.into()),
+    }
+    let accession = provider
+        .gene_to_mane_accession(name)
+        .ok_or_else(|| BridgeError::UnknownTranscript(name.to_string()))?;
+    let chrom = provider.get_chrom_accession(&accession)?;
+    Ok((accession, chrom))
 }
 
 /// Map a single transcript-relative or genomic [`Position`] to a 0-based
@@ -731,11 +700,13 @@ fn position_to_genomic_interbase(
     }
 }
 
-/// Build the (Allele, normalize-input) parts for an HGVS variant. The
-/// returned `start_ib`, `ref_bytes`, and `alt_bytes` are all in genomic
-/// orientation and ready to feed `normalize()`.
+/// Build the (Allele, normalize-input) parts for an HGVS variant, whose name
+/// [`resolve_name`] has turned into `accession` and `chrom_name`. The returned
+/// `start_ib`, `ref_bytes`, and `alt_bytes` are all in genomic orientation and
+/// ready to feed `normalize()`.
 fn build_allele_parts<R: RefSeq + ?Sized>(
     variant: &HgvsVariant<'_>,
+    accession: &str,
     provider: &dyn TranscriptProvider,
     chrom_name: &str,
     raw_digest: &str,
@@ -747,18 +718,10 @@ fn build_allele_parts<R: RefSeq + ?Sized>(
         warnings.extend(std::iter::once(BridgeWarning::UncertainExpression));
     }
 
-    let accession = if looks_like_gene_symbol(variant.accession) {
-        provider
-            .gene_to_mane_accession(variant.accession)
-            .ok_or_else(|| ProviderError::NoManeTranscript(variant.accession.to_string()))?
-    } else {
-        variant.accession.to_string()
-    };
-
     let (start_ib, end_ib, strand) = range_and_edit_to_genomic(
         &variant.posedit.pos,
         &variant.posedit.edit,
-        &accession,
+        accession,
         variant.reference_type,
         provider,
     )?;
@@ -961,36 +924,6 @@ fn finalize_vrs_id<R: RefSeq + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_looks_like_gene_symbol() {
-        // Real HGNC gene symbols — must be treated as gene symbols.
-        assert!(looks_like_gene_symbol("BRAF"));
-        assert!(looks_like_gene_symbol("TP53"));
-        assert!(looks_like_gene_symbol("KIT")); // was blocked by "KI"
-        assert!(looks_like_gene_symbol("MTOR")); // was blocked by "MT"
-        assert!(looks_like_gene_symbol("MTHFR")); // was blocked by "MT"
-        assert!(looks_like_gene_symbol("GLI1")); // was blocked by "GL"
-        assert!(looks_like_gene_symbol("KIF5B")); // letter after "KI"
-        assert!(looks_like_gene_symbol("MT-CO1")); // mito gene symbol, not the chrom
-        assert!(looks_like_gene_symbol("MT-ND1"));
-
-        // NCBI / Ensembl / chrom accessions — not gene symbols.
-        assert!(!looks_like_gene_symbol("NM_004333.6"));
-        assert!(!looks_like_gene_symbol("NC_000007.14"));
-        assert!(!looks_like_gene_symbol("ENST00000288602"));
-        assert!(!looks_like_gene_symbol("ENSG00000157764"));
-        assert!(!looks_like_gene_symbol("chr7"));
-        assert!(!looks_like_gene_symbol("chrM"));
-        assert!(!looks_like_gene_symbol("chrMT"));
-
-        // Mitochondrial chromosome name and unplaced-scaffold accessions.
-        assert!(!looks_like_gene_symbol("MT")); // exact chrom name
-        assert!(!looks_like_gene_symbol("GL000220.1")); // versioned scaffold
-        assert!(!looks_like_gene_symbol("KI270728.1")); // versioned scaffold
-        assert!(!looks_like_gene_symbol("GL000220")); // unversioned scaffold
-        assert!(!looks_like_gene_symbol("KI270728")); // unversioned scaffold
-    }
 
     /// Golden VRS id for `chrF:g.6C>T` over the synthetic `chrF` contig. This is
     /// the cross-surface parity anchor: the wasm `hgvs_to_vrs_id` binding

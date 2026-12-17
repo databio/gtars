@@ -82,6 +82,7 @@ fn run_one_record(
         n2d,
         Cursor::new(vcf.into_bytes()),
         VrsVersion::V2_0,
+        false,
         |r| out.push(r),
     )?;
     Ok(out)

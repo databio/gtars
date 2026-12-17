@@ -3688,30 +3688,50 @@ impl PyRefgetStore {
     ///
     /// Args:
     ///     collection_digest (str): Digest of the sequence collection (genome assembly).
-    ///     vcf_path (str): Path to a plain-text VCF file.
+    ///     vcf_path (str): Path to a VCF file (plain, gzip, or BGZF).
     ///     vrs_version (str): VRS version the identifiers follow: "1.0" to
     ///         "1.3", "2.0" (default) or "2.1". 1.x identifiers all differ
     ///         from 2.x ones; 2.0 and 2.1 differ only for some insertions into
     ///         repeats.
+    ///     skip_bad_lines (bool): What to do with a line gtars cannot use: its
+    ///         chromosome is not in the genome, it cannot be parsed, or its REF
+    ///         does not match the genome. False (default) raises an error that
+    ///         names the line. True leaves such lines out and gives one warning
+    ///         with the number skipped for each reason.
     ///
     /// Returns:
-    ///     list[dict]: Each dict has keys: chrom, pos, ref, alt, vrs_id.
-    #[pyo3(signature = (collection_digest, vcf_path, vrs_version = "2.0"))]
+    ///     list[dict]: One dict per ALT that is a sequence, with keys chrom, pos,
+    ///         ref, alt, vrs_id. ``pos`` is 0-based: the VCF's POS minus 1.
+    ///         ``ref`` and ``alt`` are as the VCF wrote them. Other ALTs
+    ///         (``<DEL>``, ``*``, ``.``, breakends) have no VRS ID and give no
+    ///         dict, whatever ``skip_bad_lines`` is.
+    ///
+    /// Raises:
+    ///     RuntimeError: If a line cannot be used and ``skip_bad_lines`` is False.
+    #[pyo3(signature = (collection_digest, vcf_path, vrs_version = "2.0", skip_bad_lines = false))]
     fn compute_vrs_ids<'py>(
         &self,
         py: Python<'py>,
         collection_digest: &str,
         vcf_path: &str,
         vrs_version: &str,
+        skip_bad_lines: bool,
     ) -> PyResult<Vec<Bound<'py, pyo3::types::PyDict>>> {
         let version = crate::vrs::parse_vrs_version(vrs_version)?;
-        let results = self
+        let (results, skipped) = self
             .with_store(py, |s| {
-                gtars_vrs::vcf::compute_vrs_ids_from_vcf(s, collection_digest, vcf_path, version)
+                gtars_vrs::vcf::compute_vrs_ids_from_vcf(
+                    s,
+                    collection_digest,
+                    vcf_path,
+                    version,
+                    skip_bad_lines,
+                )
             })
             .map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!("VRS computation failed: {:#}", e))
-        })?;
+                pyo3::exceptions::PyRuntimeError::new_err(format!("VRS computation failed: {:#}", e))
+            })?;
+        crate::vrs::warn_skipped(py, &skipped)?;
 
         let mut py_results = Vec::with_capacity(results.len());
         for r in &results {
@@ -3820,10 +3840,13 @@ impl PyRefgetStore {
     ///     threads (int, optional): Worker threads. Defaults to available cores.
     ///     vrs_version (str): VRS version the identifiers follow: "1.0" to
     ///         "1.3", "2.0" (default) or "2.1".
+    ///     skip_bad_lines (bool): As for ``compute_vrs_ids``. After an error the
+    ///         TSV holds the rows of the lines before the bad one.
     ///
     /// Returns:
     ///     int: Number of VRS results written.
-    #[pyo3(signature = (collection_digest, vcf_path, output_path, threads = None, vrs_version = "2.0"))]
+    #[pyo3(signature = (collection_digest, vcf_path, output_path, threads = None, vrs_version = "2.0", skip_bad_lines = false))]
+    #[allow(clippy::too_many_arguments)]
     fn compute_vrs_ids_parallel(
         &self,
         py: Python<'_>,
@@ -3832,6 +3855,7 @@ impl PyRefgetStore {
         output_path: &str,
         threads: Option<usize>,
         vrs_version: &str,
+        skip_bad_lines: bool,
     ) -> PyResult<usize> {
         let version = crate::vrs::parse_vrs_version(vrs_version)?;
         let threads = threads.unwrap_or_else(|| {
@@ -3839,20 +3863,24 @@ impl PyRefgetStore {
                 .map(|n| n.get())
                 .unwrap_or(1)
         });
-        self.with_store(py, |store| -> anyhow::Result<usize> {
-            let file = std::fs::File::create(output_path)?;
-            gtars_vrs::vcf::compute_vrs_ids_parallel_to_tsv(
-                store,
-                collection_digest,
-                vcf_path,
-                threads,
-                version,
-                file,
-            )
-        })
-        .map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!("VRS computation failed: {:#}", e))
-        })
+        let summary = self
+            .with_store(py, |store| -> anyhow::Result<_> {
+                let file = std::fs::File::create(output_path)?;
+                gtars_vrs::vcf::compute_vrs_ids_parallel_to_tsv(
+                    store,
+                    collection_digest,
+                    vcf_path,
+                    threads,
+                    version,
+                    skip_bad_lines,
+                    file,
+                )
+            })
+            .map_err(|e| {
+                pyo3::exceptions::PyRuntimeError::new_err(format!("VRS computation failed: {:#}", e))
+            })?;
+        crate::vrs::warn_skipped(py, &summary.skipped)?;
+        Ok(summary.results)
     }
 }
 

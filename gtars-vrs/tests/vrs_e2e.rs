@@ -65,8 +65,8 @@ fn test_vcf_to_vrs_ids_end_to_end() {
     };
 
     // Run VRS ID computation
-    let results =
-        compute_vrs_ids_from_vcf(&mut store, &collection_digest, vcf_path.to_str().unwrap(), VrsVersion::V2_0)
+    let (results, _) =
+        compute_vrs_ids_from_vcf(&mut store, &collection_digest, vcf_path.to_str().unwrap(), VrsVersion::V2_0, false)
             .unwrap();
 
     // Print results for debugging
@@ -98,8 +98,8 @@ fn test_vcf_to_vrs_ids_end_to_end() {
     }
 
     // Same variant should always produce same ID (determinism)
-    let results2 =
-        compute_vrs_ids_from_vcf(&mut store, &collection_digest, vcf_path.to_str().unwrap(), VrsVersion::V2_0)
+    let (results2, _) =
+        compute_vrs_ids_from_vcf(&mut store, &collection_digest, vcf_path.to_str().unwrap(), VrsVersion::V2_0, false)
             .unwrap();
     for (a, b) in results.iter().zip(results2.iter()) {
         assert_eq!(a.vrs_id, b.vrs_id, "Non-deterministic VRS ID");

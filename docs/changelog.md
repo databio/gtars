@@ -34,6 +34,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A gene symbol now resolves to the exact MANE Select transcript. Before, every version of a transcript counted as MANE Select, and so did MANE Plus Clinical transcripts, so a name such as `KRAS:c.35G>A` could use another transcript and give a wrong position or VRS ID. Rebuild `.reftx` files made with `load_mane_summary`. HGVS names that give a transcript accession were not affected
 - A gene whose exact MANE Select version is not in the transcript file is now reported as having no MANE Select transcript, instead of using another version
 
+### VRS input checks (`gtars-vrs`, `gtars` PyPI package, `gtars-wasm`)
+Wrong input now raises an error, where it used to give a wrong VRS ID or drop a variant without a word.
+- Breaking: `vrs_id`, `vrs_digest` and `location_digest` raise `ValueError` unless `seq_digest` is `SQ.` followed by 32 base64url characters. Before, a digest without `SQ.` gave a wrong ID
+- Letter case no longer changes an ID. A lowercase REF or ALT, or a soft-masked sequence passed to `normalize_allele`, used to give a wrong ID for most variants. The rows of a VCF keep the case of the file. HGVS names with lowercase bases now work too
+- A VCF breakend such as `T]chr2:5]`, or any other ALT with a character that is not an IUPAC DNA letter, gets no ID, as `<DEL>` already got none
+- Breaking: `normalize_allele`, `vrs_id` and `vrs_digest` raise `ValueError` for an allele that is not a sequence, such as `<DEL>`, `.` or a breakend. `vrs_id`, `vrs_digest` and `location_digest` also raise it when `start` is after `end`
+- Breaking: a VCF line gtars cannot use now stops `compute_vrs_ids`, `compute_vrs_ids_parallel` and (WASM) `vcf_to_vrs_ids` with an error that names the line and the reason. Before, a chromosome name the genome does not have (`1` against `chr1`) and a line that could not be parsed were dropped without a word. Only a REF that does not match the genome was an error, and `compute_vrs_ids` left out the reason
+- Add `skip_bad_lines` (default false) to those three functions. It leaves such lines out and gives one warning with the number skipped for each reason
+- Breaking (Rust): the functions that read a VCF take a `skip_bad_lines` flag and return a `VcfSummary`, or the collected rows with a `SkippedLines`. `parse_vcf_record` returns an error for a line that is not a record
+- The name in an HGVS variant is now looked up: for `g.`, as a chromosome of the genome; for `c.` and `n.`, as a transcript and then as a gene symbol. Before, gtars guessed the kind of name from its spelling, so a chromosome called `1`, a transcript such as `LRG_199t1`, or a gene such as zebrafish `chrna1` could not be used. A name that is neither a transcript nor a gene now gives an error that says so
+- Breaking (Rust): that error is the new `BridgeError::UnknownTranscript`, in place of `ProviderError::NoManeTranscript`. A `TranscriptProvider` must return `TranscriptNotFound` from `get_chrom_accession` for a name it does not know
+- `compute_vrs_ids_parallel` now reports a bgzip VCF that is cut off in the first 18 bytes of a block. Before, it took the cut for the end of the file and lost the variants after it without a word
+- Say in the `compute_vrs_ids` docs that `pos` is 0-based: the VCF's POS minus 1
+
 ## [0.12.1] -- 2026-12-16
 
 Component versions: `gtars-refget` 0.12.1, `gtars` Python package 0.12.1, `gtars-wasm` 0.10.1, `gtars-cli` 0.11.1, `gtars-uniwig` 0.10.1, `gtars-vrs` 0.7.4.

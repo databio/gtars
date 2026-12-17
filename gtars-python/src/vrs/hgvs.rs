@@ -487,6 +487,9 @@ pub fn parse_hgvs(py: Python<'_>, s: &str) -> PyResult<HgvsVariantPy> {
 ///
 /// Args:
 ///     hgvs_str (str): HGVS expression (e.g. `"NM_004333.6:c.1799T>A"`).
+///         The name before the colon is looked up: for `g.`, as a chromosome of
+///         the collection; for `c.`/`n.`, as a transcript and then as a gene
+///         symbol, which stands for its MANE Select transcript.
 ///     provider (gtars.reftx.ReftxProvider): Transcript provider.
 ///     refget (gtars.refget.RefgetStore): Mutable RefgetStore.
 ///     collection_digest (str): Sequence collection digest (level-0).
@@ -497,7 +500,7 @@ pub fn parse_hgvs(py: Python<'_>, s: &str) -> PyResult<HgvsVariantPy> {
 ///     str: VRS allele identifier (`ga4gh:VA.<digest>`).
 ///
 /// Raises:
-///     HgvsError: parse, mapping, or refget failure.
+///     HgvsError: parse, mapping, or refget failure, or a name found nowhere.
 #[pyfunction]
 #[pyo3(signature = (hgvs_str, provider, refget, collection_digest, vrs_version = "2.0"))]
 pub fn hgvs_to_vrs_id(

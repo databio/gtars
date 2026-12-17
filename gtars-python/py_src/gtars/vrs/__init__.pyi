@@ -1,4 +1,9 @@
-"""Type stubs for the gtars.vrs module."""
+"""Type stubs for the gtars.vrs module.
+
+Every `seq_digest` is a full refget accession: "SQ." followed by the 32-character
+sha512t24u digest, such as "SQ.IIB53T8CNeJJdUqzn9V_JnRtQadwWCbl". Anything else,
+a digest without the prefix included, raises ValueError.
+"""
 
 from typing import Any, Dict, Optional
 

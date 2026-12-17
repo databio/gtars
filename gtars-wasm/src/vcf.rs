@@ -33,8 +33,15 @@ use wasm_bindgen::prelude::*;
 
 use crate::refget::RefgetStore;
 
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = console, js_name = warn)]
+    fn console_warn(message: &str);
+}
+
 /// Compute a VRS allele id for every variant in `vcf_text`, invoking `on_result`
-/// once per ALT allele with `(chrom, pos, ref, alt, vrs_id)`.
+/// once per ALT allele with `(chrom, pos, ref, alt, vrs_id)`. An ALT that is not a
+/// sequence (`<DEL>`, `*`, `.`, a breakend) has no id and is left out.
 ///
 /// `pos` is the 0-based interbase coordinate (1-based VCF POS minus one), passed
 /// as a JS number. Returns the number of results produced.
@@ -46,17 +53,22 @@ use crate::refget::RefgetStore;
 /// * `on_result` - A JS callback `(chrom, pos, ref, alt, vrs_id)`.
 /// * `vrs_version` - VRS version the identifiers follow: `"1.0"` to `"1.3"`,
 ///   `"2.0"` (the default when omitted) or `"2.1"`.
+/// * `skip_bad_lines` - What to do with a line that cannot be used: its chromosome
+///   is not in the store, it cannot be parsed, or its REF does not match the
+///   store. Omitted or `false` throws an error that names the line. `true` leaves
+///   such lines out and gives one `console.warn` with the number skipped for each
+///   reason.
 ///
 /// # Errors
-/// Returns a `JsValue` error string if reference normalization fails for a
-/// variant (e.g. a chromosome present in the VCF but missing from the store),
-/// or if the callback itself throws.
+/// Returns a `JsValue` error string for a line that cannot be used (unless
+/// `skip_bad_lines`), or if the callback itself throws.
 #[wasm_bindgen]
 pub fn vcf_to_vrs_ids(
     store: &RefgetStore,
     vcf_text: &str,
     on_result: &js_sys::Function,
     vrs_version: Option<String>,
+    skip_bad_lines: Option<bool>,
 ) -> Result<usize, JsValue> {
     let version = crate::hgvs::parse_vrs_version(vrs_version)?;
     let this = JsValue::null();
@@ -64,11 +76,12 @@ pub fn vcf_to_vrs_ids(
     let mut callback_err: Option<JsValue> = None;
 
     let reader = Cursor::new(vcf_text.as_bytes());
-    let count = compute_vrs_ids_streaming_readonly_from_reader(
+    let summary = compute_vrs_ids_streaming_readonly_from_reader(
         store.inner_readonly(),
         store.name_to_digest(),
         reader,
         version,
+        skip_bad_lines.unwrap_or(false),
         |r: VrsResult| {
             if callback_err.is_some() {
                 return; // already failed; stop calling out to JS
@@ -84,12 +97,15 @@ pub fn vcf_to_vrs_ids(
             }
         },
     )
-    .map_err(|e| JsValue::from_str(&format!("{e}")))?;
+    .map_err(|e| JsValue::from_str(&format!("{e:#}")))?;
 
     if let Some(e) = callback_err {
         return Err(e);
     }
-    Ok(count)
+    if summary.skipped.total() > 0 {
+        console_warn(&summary.skipped.to_string());
+    }
+    Ok(summary.results)
 }
 
 // ── VCF + transcript seam (design) ───────────────────────────────────────────
@@ -168,7 +184,7 @@ chrF\t10\t.\tA\t.\t.\t.\t.
             as Box<dyn FnMut(String, f64, String, String, String)>);
         let func: &js_sys::Function = cb.as_ref().unchecked_ref();
 
-        let count = vcf_to_vrs_ids(&store, vcf, func, None).expect("vcf_to_vrs_ids");
+        let count = vcf_to_vrs_ids(&store, vcf, func, None, None).expect("vcf_to_vrs_ids");
 
         assert_eq!(count, 1, "only the C>T row yields a result");
         assert_eq!(ids.borrow().len(), 1);
@@ -182,7 +198,7 @@ chrF\t10\t.\tA\t.\t.\t.\t.
             .add_sequence("chrF", CHR_F_BASES.as_bytes())
             .expect("add_sequence");
 
-        // chrZ is not in the store -> row is skipped, no error, no results.
+        // chrZ is not in the store -> with skip_bad_lines, no error, no results.
         let vcf = "chrZ\t6\t.\tC\tT\t.\t.\t.\n";
         let noop = Closure::wrap(Box::new(
             move |_c: String, _p: f64, _r: String, _a: String, _v: String| {},
@@ -190,7 +206,7 @@ chrF\t10\t.\tA\t.\t.\t.\t.
             as Box<dyn FnMut(String, f64, String, String, String)>);
         let func: &js_sys::Function = noop.as_ref().unchecked_ref();
 
-        let count = vcf_to_vrs_ids(&store, vcf, func, None).expect("vcf_to_vrs_ids");
+        let count = vcf_to_vrs_ids(&store, vcf, func, None, Some(true)).expect("vcf_to_vrs_ids");
         assert_eq!(count, 0);
     }
 }

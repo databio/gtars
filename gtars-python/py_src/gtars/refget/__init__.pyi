@@ -1752,6 +1752,38 @@ class RefgetStore:
         """
         ...
 
+    def compute_vrs_ids(
+        self,
+        collection_digest: str,
+        vcf_path: str,
+        vrs_version: str = "2.0",
+        skip_bad_lines: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Compute GA4GH VRS Allele identifiers for variants in a VCF file.
+
+        Args:
+            collection_digest: Digest of the sequence collection (genome assembly).
+            vcf_path: Path to a VCF file (plain, gzip, or BGZF).
+            vrs_version: VRS version the identifiers follow: "1.0" to "1.3",
+                "2.0" or "2.1".
+            skip_bad_lines: What to do with a line gtars cannot use: its
+                chromosome is not in the genome, it cannot be parsed, or its REF
+                does not match the genome. False raises an error that names the
+                line. True leaves such lines out and gives one warning with the
+                number skipped for each reason.
+
+        Returns:
+            One dict per ALT that is a sequence, with keys ``chrom``, ``pos``,
+            ``ref``, ``alt`` and ``vrs_id``. ``pos`` is 0-based: the VCF's POS
+            minus 1. ``ref`` and ``alt`` are as the VCF wrote them. Other ALTs
+            (``<DEL>``, ``*``, ``.``, breakends) have no VRS ID and give no dict,
+            whatever ``skip_bad_lines`` is.
+
+        Raises:
+            RuntimeError: If a line cannot be used and ``skip_bad_lines`` is False.
+        """
+        ...
+
     def compute_vrs_ids_parallel(
         self,
         collection_digest: str,
@@ -1759,6 +1791,7 @@ class RefgetStore:
         output_path: str,
         threads: Optional[int] = None,
         vrs_version: str = "2.0",
+        skip_bad_lines: bool = False,
     ) -> int:
         """Compute GA4GH VRS Allele identifiers in parallel and stream them to a TSV.
 
@@ -1775,6 +1808,8 @@ class RefgetStore:
             threads: Worker threads. Defaults to available cores.
             vrs_version: VRS version the identifiers follow: "1.0" to "1.3",
                 "2.0" or "2.1".
+            skip_bad_lines: As for ``compute_vrs_ids``. After an error the TSV
+                holds the rows of the lines before the bad one.
 
         Returns:
             Number of VRS results written.

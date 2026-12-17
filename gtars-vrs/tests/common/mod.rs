@@ -311,7 +311,7 @@ mod parallel {
 
     /// Build the shared encoded-store fixture. The VCF record set contains SNVs,
     /// insertions, deletions, multi-allelics, a symbolic allele, and an
-    /// unknown-chromosome record (exercising skip behavior). The same VCF text
+    /// unknown-chromosome record (exercising `skip_bad_lines`). The same VCF text
     /// is written both as a plain `.vcf` and as a multi-block BGZF `.vcf.bgz`
     /// with small (250-byte) payloads so lines straddle block boundaries.
     pub fn build_encoded_vcf_fixture() -> EncodedVcfFixture {

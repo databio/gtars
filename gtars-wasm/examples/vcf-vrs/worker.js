@@ -268,7 +268,8 @@ async function processVcf(buffer, isGz, name) {
     }
   };
 
-  const count = vcf_to_vrs_ids(residentStore, text, onResult);
+  // skip_bad_lines: the chromosomes missing from the store were reported above.
+  const count = vcf_to_vrs_ids(residentStore, text, onResult, undefined, true);
 
   if (batch.length) post({ type: "results", rows: batch });
   post({ type: "compute-progress", processed: count, total: count });

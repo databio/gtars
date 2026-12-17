@@ -8,6 +8,7 @@
 //! 2-bit-encoded buffer that decodes bases on the fly ([`EncodedSeq`]), without the
 //! algorithm knowing the difference.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 
 use gtars_refget::digest::alphabet::lookup_alphabet;
@@ -295,6 +296,37 @@ impl RefSeq for StoreRefSeq<'_> {
     }
 }
 
+/// Reads the bases of another view as uppercase, which is how the FASTA import
+/// stores them. A caller's own sequence may be soft-masked; uppercasing each base
+/// as it is read avoids copying a whole chromosome to change its case.
+struct Uppercase<'a, R: ?Sized>(&'a R);
+
+impl<R: RefSeq + ?Sized> RefSeq for Uppercase<'_, R> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    #[inline]
+    fn base_at(&self, i: usize) -> u8 {
+        self.0.base_at(i).to_ascii_uppercase()
+    }
+    #[inline]
+    fn extend_range(&self, start: usize, end: usize, out: &mut Vec<u8>) {
+        let from = out.len();
+        self.0.extend_range(start, end, out);
+        out[from..].make_ascii_uppercase();
+    }
+}
+
+/// `bases` in uppercase, copied only if a letter has to change.
+fn uppercase(bases: &[u8]) -> Cow<'_, [u8]> {
+    if bases.iter().any(u8::is_ascii_lowercase) {
+        Cow::Owned(bases.to_ascii_uppercase())
+    } else {
+        Cow::Borrowed(bases)
+    }
+}
+
 /// Result of normalizing an allele against a reference sequence.
 ///
 /// To get its VRS ID, use [`DigestWriter::normalized_allele_identifier`], which
@@ -521,6 +553,9 @@ impl std::error::Error for NormalizeError {}
 ///
 /// A reference allele (ref == alt) keeps its input location.
 ///
+/// Letter case carries no meaning: the sequence and both alleles are read as
+/// uppercase, and so is the returned allele.
+///
 /// # Arguments
 /// * `sequence` - Full reference chromosome sequence as bytes
 /// * `start` - 0-based interbase start position of the variant
@@ -550,6 +585,7 @@ pub fn normalize_ref<R: RefSeq + ?Sized>(
     ref_allele: &[u8],
     alt_allele: &[u8],
 ) -> Result<NormalizedAllele, NormalizeError> {
+    let sequence = &Uppercase(sequence);
     let seq_len = sequence.len();
     let s_usize = usize::try_from(start).map_err(|_| NormalizeError::StartOutOfBounds {
         start,
@@ -575,7 +611,7 @@ pub fn normalize_ref<R: RefSeq + ?Sized>(
     // (insertion) loops zero times and is correctly accepted.
     for (k, &rb) in ref_allele.iter().enumerate() {
         let actual = sequence.base_at(s_usize + k);
-        if rb.to_ascii_uppercase() != actual.to_ascii_uppercase() {
+        if rb.to_ascii_uppercase() != actual {
             let mut actual_ref = Vec::with_capacity(ref_allele.len());
             sequence.extend_range(s_usize, e, &mut actual_ref);
             return Err(NormalizeError::RefMismatch {
@@ -585,6 +621,9 @@ pub fn normalize_ref<R: RefSeq + ?Sized>(
             });
         }
     }
+
+    let ref_allele = &*uppercase(ref_allele);
+    let alt_allele = &*uppercase(alt_allele);
 
     // Step 1: Trim common prefix
     let alleles_for_trim: Vec<&[u8]> = vec![ref_allele, alt_allele];
@@ -798,7 +837,7 @@ mod tests {
         let result = normalize(seq, 2, b"g", b"t").unwrap();
         assert_eq!(result.start, 2);
         assert_eq!(result.end, 3);
-        assert_eq!(result.allele, b"t");
+        assert_eq!(result.allele, b"T");
     }
 
     #[test]

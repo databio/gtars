@@ -198,12 +198,9 @@ fn main() {
     let mut reader = open_vcf(vcf_path);
     let mut skipped_unknown_chrom = 0u64;
     while read_line(&mut *reader, &mut line) {
-        let Some(rec) = parse_vcf_record(&line) else {
+        let Some(rec) = parse_vcf_record(&line).expect("VCF record") else {
             continue;
         };
-        if rec.ref_allele.is_empty() || rec.alts.is_empty() {
-            continue;
-        }
         let raw_digest = match name_to_digest.get(rec.chrom) {
             Some(d) => d,
             None => {
