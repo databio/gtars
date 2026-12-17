@@ -156,15 +156,14 @@ impl RefgetStore {
         let mut store = self.inner.lock().map_err(lock_err)?;
         // Load the collection first to populate the name lookup
         store.load_collection(&collection_digest).map_err(to_napi_err)?;
-        let record = store
-            .get_sequence_by_name(&collection_digest, &name)
+        let member = store
+            .member_by_name(&collection_digest, &name)
             .map_err(to_napi_err)?;
         // Resolve the digest + length, then serve the whole sequence via the
         // lean partial-read path (no implicit whole-sequence download/cache).
-        let seq_digest = record.metadata().sha512t24u.clone();
-        let length = record.metadata().length;
+        let seq = member.seq();
         store
-            .get_substring(&seq_digest, 0, length)
+            .get_substring(seq.sha512t24u(), 0, seq.length())
             .map_err(to_napi_err)
     }
 

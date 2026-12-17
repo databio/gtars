@@ -47,6 +47,12 @@ pub struct RegionSetIterator<'a> {
     index: usize,
 }
 
+/// Whether a column holds a number of any kind, even one that is not a valid
+/// coordinate, such as `-1` or `1e3`.
+fn is_number(column: &str) -> bool {
+    column.trim().parse::<f64>().is_ok_and(f64::is_finite)
+}
+
 impl TryFrom<&Path> for RegionSet {
     type Error = RegionSetError;
 
@@ -116,20 +122,15 @@ impl TryFrom<&Path> for RegionSet {
                 continue;
             }
 
-            // Handling column headers like `chr start end etc` without #
+            // Handling column headers like `chr start end etc` without #.
+            // If either coordinate is a number, the line is a region with a
+            // mistake in it, and must fail below rather than be dropped.
             if first_line {
-                if parts.len() >= 3 {
-                    let is_header: bool = match parts[1].parse::<u32>() {
-                        Ok(_num) => false,
-                        Err(_) => true,
-                    };
-                    if is_header {
-                        header.push_str(&string_line);
-                        first_line = false;
-                        continue;
-                    }
-                }
                 first_line = false;
+                if parts.len() >= 3 && !is_number(&parts[1]) && !is_number(&parts[2]) {
+                    header.push_str(&string_line);
+                    continue;
+                }
             }
 
             if parts.len() < 3 {
@@ -1644,6 +1645,13 @@ mod tests {
     fn test_open_file_with_incorrect_headers() {
         let file_path = get_test_path("dummy_incorrect_headers.bed");
         let _region_set = RegionSet::try_from(file_path.to_str().unwrap()).unwrap();
+    }
+
+    #[rstest]
+    fn test_typo_in_first_line_is_an_error() {
+        let bed = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(bed.path(), "chr1\t1O0\t200\nchr1\t300\t400\n").unwrap();
+        assert!(RegionSet::try_from(bed.path()).is_err());
     }
 
     #[rstest]

@@ -111,7 +111,7 @@ fn main() {
                 Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => break,
                 Err(e) => panic!("read vcf line: {e}"),
             }
-            let Some(rec) = parse_vcf_record(&line) else {
+            let Some(rec) = parse_vcf_record(&line).expect("VCF record") else {
                 continue;
             };
             if let Some(d) = name_to_digest.get(rec.chrom) {
@@ -150,12 +150,13 @@ fn main() {
     };
     let t1 = Instant::now();
     let count = if use_bgzf {
-        compute_vrs_ids_parallel_bgzf_encoded_with_sink(&store, &needed, vcf_path, threads, VrsVersion::V2_0, on_result)
+        compute_vrs_ids_parallel_bgzf_encoded_with_sink(&store, &needed, vcf_path, threads, VrsVersion::V2_0, false, on_result)
             .expect("compute_vrs_ids_parallel_bgzf_encoded_with_sink")
     } else {
-        compute_vrs_ids_parallel_encoded(&store, &needed, vcf_path, threads, VrsVersion::V2_0, on_result)
+        compute_vrs_ids_parallel_encoded(&store, &needed, vcf_path, threads, VrsVersion::V2_0, false, on_result)
             .expect("compute_vrs_ids_parallel_encoded")
-    };
+    }
+    .results;
     let secs = t1.elapsed().as_secs_f64();
 
     eprintln!(

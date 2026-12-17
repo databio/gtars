@@ -575,8 +575,9 @@ pub fn uniwig_streaming<R: Read, W: Write>(
     };
 
     if is_gzipped {
-        // Wrap in gzip decoder, then BufReader for line iteration
-        let gz = flate2::bufread::GzDecoder::new(buf_input);
+        // Wrap in gzip decoder, then BufReader for line iteration. bgzip files
+        // are many gzip members in a row; GzDecoder would stop after the first.
+        let gz = flate2::bufread::MultiGzDecoder::new(buf_input);
         let gz_reader = BufReader::with_capacity(65536, gz);
         process_lines(gz_reader, &mut processor, &mut wig_writer,
                       &mut buf_output, output_format)?;
@@ -1151,5 +1152,30 @@ mod tests {
                 pos
             );
         }
+    }
+
+    #[test]
+    fn test_bgzip_input_matches_plain() {
+        let bed: String = (0..2000)
+            .map(|i| format!("chr1\t{}\t{}\n", i * 100 + 50, i * 100 + 90))
+            .collect();
+        // Like bgzip, write each block as a gzip stream of its own
+        let mut bgzip = Vec::new();
+        for block in bed.as_bytes().chunks(1010) {
+            let mut enc =
+                flate2::write::GzEncoder::new(&mut bgzip, flate2::Compression::default());
+            enc.write_all(block).unwrap();
+            enc.finish().unwrap();
+        }
+
+        let stream = |input: &[u8]| {
+            let mut out = Vec::new();
+            uniwig_streaming(
+                input, &mut out, HashMap::new(), 10, 1, CountType::Start, OutputFormat::Wig, 0,
+            )
+            .unwrap();
+            out
+        };
+        assert!(stream(&bgzip) == stream(bed.as_bytes()));
     }
 }

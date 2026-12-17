@@ -49,7 +49,7 @@ fn build_raw_disk_store(
     // Build in-memory in RAW mode (so on-disk bytes are 1 ASCII byte per base,
     // making the truncation silent rather than surfaced by a decoder EOF).
     let mut store = RefgetStore::in_memory();
-    store.disable_encoding();
+    store.disable_encoding().unwrap();
     assert_eq!(store.storage_mode(), StorageMode::Raw);
 
     store

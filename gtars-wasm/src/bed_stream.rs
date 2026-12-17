@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::sync::Mutex;
 
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use gtars_core::models::{Region, RegionSet};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
@@ -57,7 +57,8 @@ impl BedStreamParser {
     fn finish(mut self) -> Result<RegionSet, String> {
         if self.is_gzipped == Some(true) {
             let cursor = Cursor::new(&self.compressed_buf);
-            let mut decoder = GzDecoder::new(cursor);
+            // Reads every gzip member: bgzip files have one per block
+            let mut decoder = MultiGzDecoder::new(cursor);
             let mut decompressed = String::new();
             decoder
                 .read_to_string(&mut decompressed)

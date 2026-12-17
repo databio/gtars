@@ -64,11 +64,15 @@ def test_parallel_tsv_matches_serial(vrs_inputs, tmp_path, fmt, threads):
     _, fasta, vcfs = vrs_inputs
     store = RefgetStore.in_memory()
     meta, _ = store.add_sequence_collection_from_fasta(str(fasta))
-    serial = store.compute_vrs_ids(meta.digest, str(vcfs["plain"]))
+    with pytest.warns(UserWarning, match="skipped 1 VCF line"):
+        serial = store.compute_vrs_ids(meta.digest, str(vcfs["plain"]), skip_bad_lines=True)
     assert len(serial) > 500
 
     out = tmp_path / "out.tsv"
-    n = store.compute_vrs_ids_parallel(meta.digest, str(vcfs[fmt]), str(out), threads=threads)
+    with pytest.warns(UserWarning, match="skipped 1 VCF line"):
+        n = store.compute_vrs_ids_parallel(
+            meta.digest, str(vcfs[fmt]), str(out), threads=threads, skip_bad_lines=True
+        )
 
     header, rows = _read_tsv(out)
     assert header == ["chrom", "pos", "ref", "alt", "vrs_id"]
@@ -77,17 +81,31 @@ def test_parallel_tsv_matches_serial(vrs_inputs, tmp_path, fmt, threads):
     assert rows == expected
 
 
+@pytest.mark.filterwarnings("ignore:skipped 1 VCF line")
 def test_parallel_tsv_lazy_disk_store(vrs_inputs, tmp_path):
     """A freshly opened local store has only stubs; sequences load on demand."""
     d, fasta, vcfs = vrs_inputs
     store_dir = tmp_path / "store"
     writer = RefgetStore.on_disk(str(store_dir))
     meta, _ = writer.add_sequence_collection_from_fasta(str(fasta))
-    serial = writer.compute_vrs_ids(meta.digest, str(vcfs["plain"]))
+    serial = writer.compute_vrs_ids(meta.digest, str(vcfs["plain"]), skip_bad_lines=True)
 
     store = RefgetStore.open_local(str(store_dir))
     out = tmp_path / "out.tsv"
-    n = store.compute_vrs_ids_parallel(meta.digest, str(vcfs["bgzf"]), str(out))
+    n = store.compute_vrs_ids_parallel(
+        meta.digest, str(vcfs["bgzf"]), str(out), skip_bad_lines=True
+    )
     _, rows = _read_tsv(out)
     assert n == len(serial)
     assert rows == [[r["chrom"], str(r["pos"]), r["ref"], r["alt"], r["vrs_id"]] for r in serial]
+
+
+def test_bgzip_file_cut_in_a_block_header_is_an_error(vrs_inputs, tmp_path):
+    """The variants after the cut are lost, so it must not pass for the end of the file."""
+    _, fasta, _ = vrs_inputs
+    store = RefgetStore.in_memory()
+    meta, _ = store.add_sequence_collection_from_fasta(str(fasta))
+    cut = tmp_path / "cut.vcf.bgz"
+    cut.write_bytes(_bgzf_block(b"##fileformat=VCFv4.2\n") + _bgzf_block(b"chr1\t...")[:10])
+    with pytest.raises(RuntimeError, match="cut short"):
+        store.compute_vrs_ids_parallel(meta.digest, str(cut), str(tmp_path / "out.tsv"))

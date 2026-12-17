@@ -104,7 +104,9 @@ class SequenceRecord:
 
     Attributes:
         metadata: Sequence metadata (name, length, digests).
-        sequence: Raw sequence data if loaded, None for stubs.
+        sequence: The letters of the sequence, one byte each, if loaded. None
+            for stubs. Never packed bytes, whatever the storage mode of the
+            store the record came from.
         is_loaded: Whether sequence data is loaded (True) or just metadata (False).
     """
 
@@ -117,13 +119,10 @@ class SequenceRecord:
         ...
 
     def decode(self) -> Optional[str]:
-        """Decode and return the sequence data as a string.
-
-        For Full records with sequence data, returns the decoded sequence.
-        For Stub records without sequence data, returns None.
+        """The letters of the sequence as a string.
 
         Returns:
-            Decoded sequence string if data is available, None otherwise.
+            The sequence if its data is loaded, None for stubs.
         """
         ...
 
@@ -726,6 +725,8 @@ class RefgetStore:
             mode: The storage mode to switch to (StorageMode.Raw or StorageMode.Encoded).
 
         Raises:
+            ValueError: If the store is on disk and holds sequences. Choose the
+                mode when you create the store, before adding sequences.
             ValueError: If a sequence cannot be encoded with its stored
                 alphabet. The store's alphabet metadata is wrong and the store
                 must be re-imported. The store is left unchanged.
@@ -744,8 +745,9 @@ class RefgetStore:
         Re-encodes any existing Raw sequences in memory.
 
         Raises:
-            ValueError: If a sequence cannot be encoded with its stored
-                alphabet (see set_encoding_mode).
+            ValueError: If the store is on disk and holds sequences, or a
+                sequence cannot be encoded with its stored alphabet (see
+                set_encoding_mode).
 
         Example::
 
@@ -759,6 +761,10 @@ class RefgetStore:
         """Disable encoding, use raw byte storage.
 
         Decodes any existing Encoded sequences in memory.
+
+        Raises:
+            ValueError: If the store is on disk and holds sequences (see
+                set_encoding_mode).
 
         Example::
 
@@ -1746,6 +1752,38 @@ class RefgetStore:
         """
         ...
 
+    def compute_vrs_ids(
+        self,
+        collection_digest: str,
+        vcf_path: str,
+        vrs_version: str = "2.0",
+        skip_bad_lines: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Compute GA4GH VRS Allele identifiers for variants in a VCF file.
+
+        Args:
+            collection_digest: Digest of the sequence collection (genome assembly).
+            vcf_path: Path to a VCF file (plain, gzip, or BGZF).
+            vrs_version: VRS version the identifiers follow: "1.0" to "1.3",
+                "2.0" or "2.1".
+            skip_bad_lines: What to do with a line gtars cannot use: its
+                chromosome is not in the genome, it cannot be parsed, or its REF
+                does not match the genome. False raises an error that names the
+                line. True leaves such lines out and gives one warning with the
+                number skipped for each reason.
+
+        Returns:
+            One dict per ALT that is a sequence, with keys ``chrom``, ``pos``,
+            ``ref``, ``alt`` and ``vrs_id``. ``pos`` is 0-based: the VCF's POS
+            minus 1. ``ref`` and ``alt`` are as the VCF wrote them. Other ALTs
+            (``<DEL>``, ``*``, ``.``, breakends) have no VRS ID and give no dict,
+            whatever ``skip_bad_lines`` is.
+
+        Raises:
+            RuntimeError: If a line cannot be used and ``skip_bad_lines`` is False.
+        """
+        ...
+
     def compute_vrs_ids_parallel(
         self,
         collection_digest: str,
@@ -1753,6 +1791,7 @@ class RefgetStore:
         output_path: str,
         threads: Optional[int] = None,
         vrs_version: str = "2.0",
+        skip_bad_lines: bool = False,
     ) -> int:
         """Compute GA4GH VRS Allele identifiers in parallel and stream them to a TSV.
 
@@ -1769,6 +1808,8 @@ class RefgetStore:
             threads: Worker threads. Defaults to available cores.
             vrs_version: VRS version the identifiers follow: "1.0" to "1.3",
                 "2.0" or "2.1".
+            skip_bad_lines: As for ``compute_vrs_ids``. After an error the TSV
+                holds the rows of the lines before the bad one.
 
         Returns:
             Number of VRS results written.

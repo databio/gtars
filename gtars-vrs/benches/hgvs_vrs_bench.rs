@@ -24,7 +24,7 @@ fn main() {
 
     // Create RefgetStore from FASTA
     let mut store = RefgetStore::in_memory();
-    store.disable_encoding();
+    store.disable_encoding().unwrap();
     store.set_quiet(true);
     store
         .add_sequence_collection_from_fasta(&fasta_path, FastaImportOptions::new())
@@ -33,7 +33,7 @@ fn main() {
     let collection_digest = store
         .iter_collections()
         .next()
-        .map(|c| c.metadata.digest.clone())
+        .map(|c| c.unwrap().metadata.digest.clone())
         .expect("collection");
 
     // Create test variants (genomic only - no transcript lookup needed)

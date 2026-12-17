@@ -6,9 +6,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### RefgetStore (`gtars-refget`)
+- Fix sequences of one or two letters that read back wrong (#285). gtars used to work out from the number of bytes whether a sequence was packed, which fails when the packed form is as long as the letters: one-letter DNA and one- or two-letter protein. No published store is known to hold wrong bytes, because the FASTA import never guessed
+- Breaking: a `SequenceRecord` always holds the plain letters of its sequence, whatever the mode of the store it came from. `get_sequence`, `get_sequence_by_name`, `get_collection`, `iter_sequences` and `iter_collections` unpack loaded sequences, so use `sequence_view`, `member_by_name`, `collection_members` or `is_sequence_loaded` when you need only metadata. `loaded_bytes` still returns the stored form
+- Breaking: `add_sequence_record` takes plain letters only, and refuses a record whose data is not one byte per letter. Use the new `add_encoded_sequence` to add bytes that are already packed
+- Copying records between stores of different modes now works. Adding a record from an Encoded or Zstd store to another store used to save packed or compressed bytes as letters
+- Breaking: `iter_sequences` and `iter_collections` yield a `Result`. Stored bytes that cannot be unpacked are now an error, not wrong letters or a missing sequence
+- Breaking: `set_encoding_mode`, `enable_encoding` and `disable_encoding` refuse to change the mode of any store on disk that holds sequences, and `disable_encoding` returns a `Result`. The switch used to leave the files in the old mode, so every sequence read back wrong. Choose the mode when you create the store
+
+### VRS (`gtars-vrs`)
+- Computing VRS IDs from a Zstd store is now an error that names the cause; it used to read the compressed bytes as bases. A one-base sequence in a Raw store now gives the right ID
+
+### CLI (`gtars-cli`)
+- `gtars refget build` on an existing store stops with an error if `--raw` does not match the store's mode. It used to damage a standalone store
+- `gtars refget verify` no longer says to repair a damaged store with `gtars refget build --force`, which never rewrote damaged sequences. It says to build a new store
+
+### Python bindings (`gtars` PyPI package)
+- `set_encoding_mode`, `enable_encoding` and `disable_encoding` raise `ValueError` for a store on disk that holds sequences
+- `SequenceRecord.sequence` is now always the letters of the sequence, never packed bytes
+- Breaking: `get_sequence` and `get_sequence_by_name` raise `OSError`, not `KeyError`, when the store has the sequence but cannot read its bytes, and `get_sequence_by_alias` raises it instead of returning `None`
+
+### R bindings (R `gtars`)
+- `enable_encoding` and `disable_encoding` raise an error for a store on disk that holds sequences
+- `get_sequence` and `get_sequence_by_name` raise an error, instead of returning `NULL`, when the store has the sequence but cannot read its bytes
+
+### Compressed input
+- `gtars uniwig --streaming` and the WASM streaming BED parser now read all of a bgzip file. Before, they stopped after the first block (about 65 kB of text) and still reported success, so recompute any track made from a bgzip file with `--streaming`. `load_mane_summary` had the same fault and missed MANE flags. Plain text and ordinary gzip files were not affected
+- `AutoDecompressWriter` and `ingest_cdot` (`gtars-refget`) now read bgzip files, which they used to refuse with an error
+
+### BED files (`gtars-core`)
+- A mistake in the first line of a BED file, such as `chr1 1O0 200`, is now an error, as it is on any other line. Before, the line was taken for a column header and the region was dropped. A first line without `#` counts as a header only if neither its start nor its end column is a number
+
+### IGD (`gtars-igd`)
+- Building an IGD now stops with an error that names the file if a BED file or file list cannot be opened or read to the end, such as a gzip file that was cut short. Before, a file that could not be opened was left out silently, and a read error made `gtars igd create` run forever
+
 ### Transcripts (`gtars-refget`)
 - A gene symbol now resolves to the exact MANE Select transcript. Before, every version of a transcript counted as MANE Select, and so did MANE Plus Clinical transcripts, so a name such as `KRAS:c.35G>A` could use another transcript and give a wrong position or VRS ID. Rebuild `.reftx` files made with `load_mane_summary`. HGVS names that give a transcript accession were not affected
 - A gene whose exact MANE Select version is not in the transcript file is now reported as having no MANE Select transcript, instead of using another version
+
+### VRS input checks (`gtars-vrs`, `gtars` PyPI package, `gtars-wasm`)
+Wrong input now raises an error, where it used to give a wrong VRS ID or drop a variant without a word.
+- Breaking: `vrs_id`, `vrs_digest` and `location_digest` raise `ValueError` unless `seq_digest` is `SQ.` followed by 32 base64url characters. Before, a digest without `SQ.` gave a wrong ID
+- Letter case no longer changes an ID. A lowercase REF or ALT, or a soft-masked sequence passed to `normalize_allele`, used to give a wrong ID for most variants. The rows of a VCF keep the case of the file. HGVS names with lowercase bases now work too
+- A VCF breakend such as `T]chr2:5]`, or any other ALT with a character that is not an IUPAC DNA letter, gets no ID, as `<DEL>` already got none
+- Breaking: `normalize_allele`, `vrs_id` and `vrs_digest` raise `ValueError` for an allele that is not a sequence, such as `<DEL>`, `.` or a breakend. `vrs_id`, `vrs_digest` and `location_digest` also raise it when `start` is after `end`
+- Breaking: a VCF line gtars cannot use now stops `compute_vrs_ids`, `compute_vrs_ids_parallel` and (WASM) `vcf_to_vrs_ids` with an error that names the line and the reason. Before, a chromosome name the genome does not have (`1` against `chr1`) and a line that could not be parsed were dropped without a word. Only a REF that does not match the genome was an error, and `compute_vrs_ids` left out the reason
+- Add `skip_bad_lines` (default false) to those three functions. It leaves such lines out and gives one warning with the number skipped for each reason
+- Breaking (Rust): the functions that read a VCF take a `skip_bad_lines` flag and return a `VcfSummary`, or the collected rows with a `SkippedLines`. `parse_vcf_record` returns an error for a line that is not a record
+- The name in an HGVS variant is now looked up: for `g.`, as a chromosome of the genome; for `c.` and `n.`, as a transcript and then as a gene symbol. Before, gtars guessed the kind of name from its spelling, so a chromosome called `1`, a transcript such as `LRG_199t1`, or a gene such as zebrafish `chrna1` could not be used. A name that is neither a transcript nor a gene now gives an error that says so
+- Breaking (Rust): that error is the new `BridgeError::UnknownTranscript`, in place of `ProviderError::NoManeTranscript`. A `TranscriptProvider` must return `TranscriptNotFound` from `get_chrom_accession` for a name it does not know
+- `compute_vrs_ids_parallel` now reports a bgzip VCF that is cut off in the first 18 bytes of a block. Before, it took the cut for the end of the file and lost the variants after it without a word
+- Say in the `compute_vrs_ids` docs that `pos` is 0-based: the VCF's POS minus 1
 
 ## [0.12.1] -- 2026-12-16
 

@@ -25,7 +25,7 @@
 //! ```
 
 use gtars_refget::digest::{
-    AlphabetType, FastaStreamHasher, SequenceCollection, SequenceMetadata, SequenceRecord,
+    AlphabetType, FastaStreamHasher, SequenceCollection, SequenceMetadata,
     byte_range_for_bases, canonicalize_json, compare_level2_json,
     decode_substring_from_bytes_at_offset, digest_fasta_bytes, digest_sequence, lookup_alphabet,
     md5, sha512t24u,
@@ -33,7 +33,7 @@ use gtars_refget::digest::{
 use gtars_refget::store::{ReadonlyRefgetStore, RefgetStore as CoreRefgetStore};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use wasm_bindgen::prelude::*;
 
 // ============================================================================
@@ -581,18 +581,6 @@ impl RefgetStore {
     ) -> Result<(), JsError> {
         let alphabet_type = parse_alphabet(alphabet)
             .ok_or_else(|| JsError::new(&format!("unsupported alphabet: {alphabet}")))?;
-        let bps = lookup_alphabet(&alphabet_type).bits_per_symbol;
-        let expected = length.saturating_mul(bps).div_ceil(8);
-        if encoded.len() != expected {
-            return Err(JsError::new(&format!(
-                "encoded length {} does not match expected {} for length={} alphabet={} ({} bits/symbol)",
-                encoded.len(),
-                expected,
-                length,
-                alphabet,
-                bps
-            )));
-        }
         let metadata = SequenceMetadata {
             name: name.to_string(),
             description: None,
@@ -602,12 +590,8 @@ impl RefgetStore {
             alphabet: alphabet_type,
             fai: None,
         };
-        let record = SequenceRecord::Full {
-            metadata,
-            sequence: Arc::new(encoded.to_vec()),
-        };
         self.inner
-            .add_sequence_record(record, true)
+            .add_encoded_sequence(metadata, encoded.to_vec(), true)
             .map_err(|e| JsError::new(&format!("failed to add encoded sequence '{name}': {e}")))?;
         self.register_name(name, sha512t24u);
         Ok(())

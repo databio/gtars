@@ -26,8 +26,6 @@ use std::io::{BufRead, BufReader};
 use std::time::Instant;
 
 use flate2::read::MultiGzDecoder;
-use gtars_refget::digest::alphabet::lookup_alphabet;
-use gtars_refget::digest::decode_substring_from_bytes;
 use gtars_refget::store::{ReadonlyRefgetStore, RefgetStore};
 use gtars_vrs::digest::DigestWriter;
 use gtars_vrs::normalize::{normalize_ref, ref_view_for, RefView};
@@ -200,12 +198,9 @@ fn main() {
     let mut reader = open_vcf(vcf_path);
     let mut skipped_unknown_chrom = 0u64;
     while read_line(&mut *reader, &mut line) {
-        let Some(rec) = parse_vcf_record(&line) else {
+        let Some(rec) = parse_vcf_record(&line).expect("VCF record") else {
             continue;
         };
-        if rec.ref_allele.is_empty() || rec.alts.is_empty() {
-            continue;
-        }
         let raw_digest = match name_to_digest.get(rec.chrom) {
             Some(d) => d,
             None => {
@@ -256,14 +251,12 @@ fn main() {
     for d in &digests {
         let rec = store.get_sequence(d.as_str()).unwrap_or_else(|e| panic!("get_sequence {d}: {e}"));
         let meta = rec.metadata();
-        let alphabet = lookup_alphabet(&meta.alphabet);
-        let enc = rec.sequence().unwrap_or_else(|| panic!("sequence {d} not resident/encoded"));
+        let enc = store.loaded_bytes(d).unwrap_or_else(|| panic!("sequence {d} not resident/encoded"));
         encoded_resident += enc.len() as u64;
         decoded_resident += meta.length as u64;
         // Decode once for the decoded arm (and for verify) — benchmark-specific and
         // intentionally NOT routed through the shared builder.
-        let dec = decode_substring_from_bytes(enc, 0, meta.length, alphabet);
-        decoded.push(dec);
+        decoded.push(rec.sequence().expect("loaded").to_vec());
         // Encoded arm uses the canonical RefView, built once via the shared builder.
         let encoded_view = ref_view_for(&store, d.as_str())
             .unwrap_or_else(|e| panic!("ref_view_for {d}: {e}"));

@@ -97,7 +97,7 @@ mod synthetic {
         let fasta = dir.join("synthetic.fa");
 
         let mut store = RefgetStore::in_memory();
-        store.disable_encoding();
+        store.disable_encoding().unwrap();
         store.set_quiet(true);
         store
             .add_sequence_collection_from_fasta(
@@ -110,7 +110,7 @@ mod synthetic {
         let collection_digest = store
             .iter_collections()
             .next()
-            .map(|c| c.metadata.digest.clone())
+            .map(|c| c.unwrap().metadata.digest.clone())
             .expect("collection");
 
         let coll = store.get_collection(&collection_digest).unwrap();
@@ -297,26 +297,21 @@ mod parallel {
             self.open_serial()
         }
 
-        /// A Raw-mode (decoded, 1 byte/base) readonly view of the fixture store.
-        ///
-        /// `set_encoding_mode` only re-encodes/decodes sequences that are
-        /// already resident, so we load every needed sequence first and then
-        /// `disable_encoding` to convert the in-memory bytes to Raw (1
-        /// byte/base, `bytes.len() == length`).
+        /// The fixture's sequences in a Raw store (1 byte/base) in memory.
         pub fn open_raw(&self) -> ReadonlyRefgetStore {
-            let mut store = RefgetStore::open_local(&self.store_dir).unwrap();
-            store.load_all_collections().unwrap();
+            let source = self.open_serial();
+            let mut store = RefgetStore::in_memory();
+            store.disable_encoding().unwrap();
             for d in self.name_to_digest.values() {
-                store.load_sequence(d.as_str()).unwrap();
+                store.add_sequence_record(source.get_sequence(d).unwrap(), false).unwrap();
             }
-            store.disable_encoding(); // StorageMode::Raw: 1 byte/base, len == length
             store.into_readonly()
         }
     }
 
     /// Build the shared encoded-store fixture. The VCF record set contains SNVs,
     /// insertions, deletions, multi-allelics, a symbolic allele, and an
-    /// unknown-chromosome record (exercising skip behavior). The same VCF text
+    /// unknown-chromosome record (exercising `skip_bad_lines`). The same VCF text
     /// is written both as a plain `.vcf` and as a multi-block BGZF `.vcf.bgz`
     /// with small (250-byte) payloads so lines straddle block boundaries.
     pub fn build_encoded_vcf_fixture() -> EncodedVcfFixture {

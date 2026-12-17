@@ -117,7 +117,7 @@ impl TxStoreBuilder {
     pub fn load_mane_summary<P: AsRef<Path>>(&mut self, path: P) -> Result<usize> {
         let file = File::open(path.as_ref())?;
         let reader: Box<dyn BufRead> = if path.as_ref().extension().is_some_and(|e| e == "gz") {
-            Box::new(BufReader::new(flate2::read::GzDecoder::new(file)))
+            Box::new(BufReader::new(flate2::read::MultiGzDecoder::new(file)))
         } else {
             Box::new(BufReader::new(file))
         };
@@ -203,7 +203,7 @@ impl TxStoreBuilder {
 
         let reader: Box<dyn std::io::Read> =
             if path.as_ref().extension().is_some_and(|e| e == "gz") {
-                Box::new(flate2::read::GzDecoder::new(BufReader::with_capacity(
+                Box::new(flate2::read::MultiGzDecoder::new(BufReader::with_capacity(
                     READ_BUFFER_SIZE,
                     file,
                 )))

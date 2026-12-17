@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::ArgMatches;
 
 use gtars_refget::store::{
@@ -45,11 +45,11 @@ fn run_cache(matches: &ArgMatches) -> Result<()> {
     } else if let Some(c) = matches.get_one::<String>("collection") {
         let resolved = resolve_collection_arg(&store, c)?;
         store
-            .get_collection(&resolved)
-            .map_err(|e| anyhow::anyhow!("Failed to load collection {}: {}", resolved, e))?
-            .sequences
-            .iter()
-            .map(|r| r.metadata().sha512t24u.clone())
+            .load_collection(&resolved)
+            .map_err(|e| anyhow::anyhow!("Failed to load collection {}: {}", resolved, e))?;
+        store
+            .collection_members(&resolved)?
+            .map(|m| m.seq().sha512t24u().to_string())
             .collect()
     } else {
         store
@@ -209,13 +209,14 @@ fn run_build(matches: &ArgMatches) -> Result<()> {
     if let Some(cap) = pack_cap {
         store.set_pack_cap_bytes(cap);
     }
-    // Mode must be set before any bytes are written (a no-op guard protects a
-    // populated packed store from re-encoding — see set_encoding_mode).
-    if raw {
-        store.set_encoding_mode(StorageMode::Raw)?;
-    } else {
-        store.set_encoding_mode(StorageMode::Encoded)?;
-    }
+    // Mode must be set before any bytes are written: a store that already
+    // holds sequences refuses to change it.
+    let wanted = if raw { StorageMode::Raw } else { StorageMode::Encoded };
+    store.set_encoding_mode(wanted).with_context(|| match store.storage_mode() {
+        StorageMode::Raw => "this store is in Raw mode; add --raw to import into it",
+        StorageMode::Encoded => "this store is in Encoded mode; leave out --raw to import into it",
+        StorageMode::Zstd => "this store is in Zstd mode, which this command cannot write",
+    })?;
 
     let mode = if raw { "Raw" } else { "Encoded" };
     let layout = if packed { "packed" } else { "standalone" };
@@ -548,8 +549,9 @@ fn run_verify(matches: &ArgMatches) -> Result<()> {
 
     if report.n_failed > 0 {
         eprintln!(
-            "Failing sequences cannot be repaired in place; re-import the affected \
-             collection(s) from the source FASTA (gtars refget build --force ...)."
+            "gtars cannot repair these sequences. Build a new store with \
+             `gtars refget build -o <new store> <fasta>...`, using every FASTA this store was \
+             made from."
         );
         return Err(anyhow::anyhow!(
             "{} of {} sequences failed verification",

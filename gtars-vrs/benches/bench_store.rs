@@ -62,10 +62,11 @@ fn main() {
     // Step 2: Stream VRS IDs from VCF (suppress output for speed)
     eprintln!("\nProcessing VCF: {}", vcf_path);
     let t1 = Instant::now();
-    let count = compute_vrs_ids_streaming(&mut store, collection_digest, vcf_path, VrsVersion::V2_0, |_r| {
+    let count = compute_vrs_ids_streaming(&mut store, collection_digest, vcf_path, VrsVersion::V2_0, false, |_r| {
         // suppress output for benchmark
     })
-    .expect("Failed to compute VRS IDs");
+    .expect("Failed to compute VRS IDs")
+    .results;
     let vrs_time = t1.elapsed();
 
     let throughput = count as f64 / vrs_time.as_secs_f64();

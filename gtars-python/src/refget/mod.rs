@@ -305,7 +305,9 @@ pub struct PyFaiRecord {
 ///
 /// Attributes:
 ///     metadata (SequenceMetadata): Sequence metadata (name, length, digests).
-///     sequence (bytes | None): Raw sequence data if loaded, None for stubs.
+///     sequence (bytes | None): The letters of the sequence, one byte each, if
+///         loaded. None for stubs. Never packed bytes, whatever the storage
+///         mode of the store the record came from.
 #[pyclass(name = "SequenceRecord", module = "gtars.refget")]
 #[derive(Clone)]
 pub struct PySequenceRecord {
@@ -895,14 +897,10 @@ impl PySequenceRecord {
         self.sequence.is_some()
     }
 
-    /// Decode the sequence data to a string.
-    ///
-    /// This method decodes the sequence data stored in this record. It handles
-    /// both raw (uncompressed UTF-8) and encoded (bit-packed) data automatically
-    /// based on the alphabet type.
+    /// The letters of the sequence as a string.
     ///
     /// Returns:
-    ///     Optional[str]: The decoded sequence string if data is loaded, None otherwise.
+    ///     Optional[str]: The sequence if data is loaded, None otherwise.
     ///
     /// Example:
     ///     >>> record = store.get_sequence_by_name(digest, "chr1")
@@ -910,8 +908,7 @@ impl PySequenceRecord {
     ///     >>> if sequence:
     ///     ...     print(f"First 50 bases: {sequence[:50]}")
     pub fn decode(&self) -> Option<String> {
-        let rust_record = SequenceRecord::from(self.clone());
-        rust_record.decode()
+        String::from_utf8(self.sequence.clone()?).ok()
     }
 }
 
@@ -1556,6 +1553,32 @@ impl PyRefgetStore {
     }
 }
 
+/// The exception for a failed read: KeyError if the store does not have the
+/// sequence, OSError if it does but its bytes could not be read or unpacked.
+fn read_error(in_store: bool, what: &str, e: anyhow::Error) -> PyErr {
+    if in_store {
+        pyo3::exceptions::PyIOError::new_err(format!("Could not read sequence {what}: {e:#}"))
+    } else {
+        pyo3::exceptions::PyKeyError::new_err(format!("Sequence not found: {what} ({e:#})"))
+    }
+}
+
+/// The sequence an alias names, or `None` if the store has no such alias or
+/// sequence.
+fn sequence_by_alias(
+    store: &ReadonlyRefgetStore,
+    namespace: &str,
+    alias: &str,
+) -> PyResult<Option<PySequenceRecord>> {
+    if store.get_sequence_metadata_by_alias(namespace, alias).is_none() {
+        return Ok(None);
+    }
+    store
+        .get_sequence_by_alias(namespace, alias)
+        .map(|r| Some(PySequenceRecord::from(r)))
+        .map_err(|e| read_error(true, &format!("{namespace}/{alias}"), e))
+}
+
 /// Lock a mutex, recovering the data if an earlier holder panicked.
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -1680,19 +1703,18 @@ impl PyRefgetStore {
     /// Args:
     ///     mode: The storage mode to switch to (StorageMode.Raw or StorageMode.Encoded)
     ///
-    /// Raises:
-    ///     ValueError: If mode is StorageMode.Zstd, which cannot be set from Python.
-    ///
     /// Example:
     ///     >>> from gtars.refget import RefgetStore, StorageMode
     ///     >>> store = RefgetStore.in_memory()
     ///     >>> store.set_encoding_mode(StorageMode.Raw)
     ///
     /// Raises:
-    ///     ValueError: If mode is StorageMode.Zstd, which cannot be set from
-    ///         Python, or if a sequence cannot be encoded with its stored
+    ///     ValueError: If the store is on disk and holds sequences. Choose the
+    ///         mode when you create the store, before adding sequences.
+    ///     ValueError: If a sequence cannot be encoded with its stored
     ///         alphabet. The store's alphabet metadata is wrong and the store
     ///         must be re-imported. The store is left unchanged.
+    ///     ValueError: If mode is StorageMode.Zstd, which cannot be set from Python.
     fn set_encoding_mode(&self, py: Python<'_>, mode: PyStorageMode) -> PyResult<()> {
         if matches!(mode, PyStorageMode::Zstd) {
             return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
@@ -1712,8 +1734,9 @@ impl PyRefgetStore {
     ///     >>> store.enable_encoding()   # Back to Encoded
     ///
     /// Raises:
-    ///     ValueError: If a sequence cannot be encoded with its stored
-    ///         alphabet (see set_encoding_mode).
+    ///     ValueError: If the store is on disk and holds sequences, or a
+    ///         sequence cannot be encoded with its stored alphabet (see
+    ///         set_encoding_mode).
     fn enable_encoding(&self, py: Python<'_>) -> PyResult<()> {
         self.with_store(py, |s| s.enable_encoding())
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{e:#}")))
@@ -1725,8 +1748,13 @@ impl PyRefgetStore {
     /// Example:
     ///     >>> store = RefgetStore.in_memory()
     ///     >>> store.disable_encoding()  # Switch to Raw mode
-    fn disable_encoding(&self, py: Python<'_>) {
-        self.with_store(py, |s| s.disable_encoding());
+    ///
+    /// Raises:
+    ///     ValueError: If the store is on disk and holds sequences (see
+    ///         set_encoding_mode).
+    fn disable_encoding(&self, py: Python<'_>) -> PyResult<()> {
+        self.with_store(py, |s| s.disable_encoding())
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{e:#}")))
     }
 
     /// Set whether to suppress progress output.
@@ -1826,7 +1854,7 @@ impl PyRefgetStore {
     fn add_sequence(&self, py: Python<'_>, sequence: PySequenceRecord, force: bool) -> PyResult<()> {
         let sr = SequenceRecord::from(sequence);
         self.with_store(py, |s| s.add_sequence_record(sr, force))
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("{}", e)))
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("{:#}", e)))
     }
 
     /// Add a sequence collection from a FASTA file.
@@ -2071,14 +2099,11 @@ impl PyRefgetStore {
     ///     >>> record = store.get_sequence("SQ.aKF498dAxcJAqme6QYQ7EZ07-fiw8Kw2")
     fn get_sequence(&self, py: Python<'_>, digest: &str) -> PyResult<PySequenceRecord> {
         let digest = strip_sq_prefix(digest);
-        self.with_store(py, |s| s.get_sequence(digest))
-            .map(PySequenceRecord::from)
-            .map_err(|e| {
-                pyo3::exceptions::PyKeyError::new_err(format!(
-                    "Sequence not found: {} ({})",
-                    digest, e
-                ))
-            })
+        self.with_store(py, |s| {
+            s.get_sequence(digest)
+                .map_err(|e| read_error(s.sequence_view(digest).is_some(), digest, e))
+        })
+        .map(PySequenceRecord::from)
     }
 
     /// Retrieve a sequence by collection digest and sequence name.
@@ -2109,14 +2134,13 @@ impl PyRefgetStore {
         sequence_name: &str,
     ) -> PyResult<PySequenceRecord> {
         let collection_digest = strip_sq_prefix(collection_digest);
-        self.with_store(py, |s| s.get_sequence_by_name(collection_digest, sequence_name))
-            .map(PySequenceRecord::from)
-            .map_err(|e| {
-                pyo3::exceptions::PyKeyError::new_err(format!(
-                    "Sequence '{}' not found in collection {} ({})",
-                    sequence_name, collection_digest, e
-                ))
+        self.with_store(py, |s| {
+            s.get_sequence_by_name(collection_digest, sequence_name).map_err(|e| {
+                let known = s.member_by_name(collection_digest, sequence_name).is_ok();
+                read_error(known, &format!("'{sequence_name}' in collection {collection_digest}"), e)
             })
+        })
+        .map(PySequenceRecord::from)
     }
 
     /// Get metadata for a single sequence by digest (no sequence data).
@@ -2737,8 +2761,9 @@ impl PyRefgetStore {
     /// Example:
     ///     >>> for coll in store.iter_collections():
     ///     ...     print(f"{coll.digest}: {len(coll.sequences)} sequences")
-    fn iter_collections(&self, py: Python<'_>) -> Vec<PySequenceCollection> {
-        self.with_store(py, |s| s.iter_collections().map(PySequenceCollection::from).collect())
+    fn iter_collections(&self, py: Python<'_>) -> PyResult<Vec<PySequenceCollection>> {
+        self.with_store(py, |s| s.iter_collections().map(|c| c.map(PySequenceCollection::from)).collect::<anyhow::Result<_>>())
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("{e:#}")))
     }
 
     /// Iterate over all sequences with their data loaded.
@@ -2754,8 +2779,9 @@ impl PyRefgetStore {
     /// Example:
     ///     >>> for seq in store.iter_sequences():
     ///     ...     print(f"{seq.metadata.name}: {seq.decode()[:20]}...")
-    fn iter_sequences(&self, py: Python<'_>) -> Vec<PySequenceRecord> {
-        self.with_store(py, |s| s.iter_sequences().map(PySequenceRecord::from).collect())
+    fn iter_sequences(&self, py: Python<'_>) -> PyResult<Vec<PySequenceRecord>> {
+        self.with_store(py, |s| s.iter_sequences().map(|r| r.map(PySequenceRecord::from)).collect::<anyhow::Result<_>>())
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("{e:#}")))
     }
 
     /// Returns statistics about the store.
@@ -3354,9 +3380,8 @@ impl PyRefgetStore {
         py: Python<'_>,
         namespace: &str,
         alias: &str,
-    ) -> Option<PySequenceRecord> {
-        self.with_store(py, |s| s.get_sequence_by_alias(namespace, alias).ok())
-            .map(PySequenceRecord::from)
+    ) -> PyResult<Option<PySequenceRecord>> {
+        self.with_store(py, |s| sequence_by_alias(s, namespace, alias))
     }
 
     /// Reverse lookup: find all aliases pointing to this sequence digest.
@@ -3663,30 +3688,50 @@ impl PyRefgetStore {
     ///
     /// Args:
     ///     collection_digest (str): Digest of the sequence collection (genome assembly).
-    ///     vcf_path (str): Path to a plain-text VCF file.
+    ///     vcf_path (str): Path to a VCF file (plain, gzip, or BGZF).
     ///     vrs_version (str): VRS version the identifiers follow: "1.0" to
     ///         "1.3", "2.0" (default) or "2.1". 1.x identifiers all differ
     ///         from 2.x ones; 2.0 and 2.1 differ only for some insertions into
     ///         repeats.
+    ///     skip_bad_lines (bool): What to do with a line gtars cannot use: its
+    ///         chromosome is not in the genome, it cannot be parsed, or its REF
+    ///         does not match the genome. False (default) raises an error that
+    ///         names the line. True leaves such lines out and gives one warning
+    ///         with the number skipped for each reason.
     ///
     /// Returns:
-    ///     list[dict]: Each dict has keys: chrom, pos, ref, alt, vrs_id.
-    #[pyo3(signature = (collection_digest, vcf_path, vrs_version = "2.0"))]
+    ///     list[dict]: One dict per ALT that is a sequence, with keys chrom, pos,
+    ///         ref, alt, vrs_id. ``pos`` is 0-based: the VCF's POS minus 1.
+    ///         ``ref`` and ``alt`` are as the VCF wrote them. Other ALTs
+    ///         (``<DEL>``, ``*``, ``.``, breakends) have no VRS ID and give no
+    ///         dict, whatever ``skip_bad_lines`` is.
+    ///
+    /// Raises:
+    ///     RuntimeError: If a line cannot be used and ``skip_bad_lines`` is False.
+    #[pyo3(signature = (collection_digest, vcf_path, vrs_version = "2.0", skip_bad_lines = false))]
     fn compute_vrs_ids<'py>(
         &self,
         py: Python<'py>,
         collection_digest: &str,
         vcf_path: &str,
         vrs_version: &str,
+        skip_bad_lines: bool,
     ) -> PyResult<Vec<Bound<'py, pyo3::types::PyDict>>> {
         let version = crate::vrs::parse_vrs_version(vrs_version)?;
-        let results = self
+        let (results, skipped) = self
             .with_store(py, |s| {
-                gtars_vrs::vcf::compute_vrs_ids_from_vcf(s, collection_digest, vcf_path, version)
+                gtars_vrs::vcf::compute_vrs_ids_from_vcf(
+                    s,
+                    collection_digest,
+                    vcf_path,
+                    version,
+                    skip_bad_lines,
+                )
             })
             .map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!("VRS computation failed: {}", e))
-        })?;
+                pyo3::exceptions::PyRuntimeError::new_err(format!("VRS computation failed: {:#}", e))
+            })?;
+        crate::vrs::warn_skipped(py, &skipped)?;
 
         let mut py_results = Vec::with_capacity(results.len());
         for r in &results {
@@ -3795,10 +3840,13 @@ impl PyRefgetStore {
     ///     threads (int, optional): Worker threads. Defaults to available cores.
     ///     vrs_version (str): VRS version the identifiers follow: "1.0" to
     ///         "1.3", "2.0" (default) or "2.1".
+    ///     skip_bad_lines (bool): As for ``compute_vrs_ids``. After an error the
+    ///         TSV holds the rows of the lines before the bad one.
     ///
     /// Returns:
     ///     int: Number of VRS results written.
-    #[pyo3(signature = (collection_digest, vcf_path, output_path, threads = None, vrs_version = "2.0"))]
+    #[pyo3(signature = (collection_digest, vcf_path, output_path, threads = None, vrs_version = "2.0", skip_bad_lines = false))]
+    #[allow(clippy::too_many_arguments)]
     fn compute_vrs_ids_parallel(
         &self,
         py: Python<'_>,
@@ -3807,6 +3855,7 @@ impl PyRefgetStore {
         output_path: &str,
         threads: Option<usize>,
         vrs_version: &str,
+        skip_bad_lines: bool,
     ) -> PyResult<usize> {
         let version = crate::vrs::parse_vrs_version(vrs_version)?;
         let threads = threads.unwrap_or_else(|| {
@@ -3814,20 +3863,24 @@ impl PyRefgetStore {
                 .map(|n| n.get())
                 .unwrap_or(1)
         });
-        self.with_store(py, |store| -> anyhow::Result<usize> {
-            let file = std::fs::File::create(output_path)?;
-            gtars_vrs::vcf::compute_vrs_ids_parallel_to_tsv(
-                store,
-                collection_digest,
-                vcf_path,
-                threads,
-                version,
-                file,
-            )
-        })
-        .map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!("VRS computation failed: {:#}", e))
-        })
+        let summary = self
+            .with_store(py, |store| -> anyhow::Result<_> {
+                let file = std::fs::File::create(output_path)?;
+                gtars_vrs::vcf::compute_vrs_ids_parallel_to_tsv(
+                    store,
+                    collection_digest,
+                    vcf_path,
+                    threads,
+                    version,
+                    skip_bad_lines,
+                    file,
+                )
+            })
+            .map_err(|e| {
+                pyo3::exceptions::PyRuntimeError::new_err(format!("VRS computation failed: {:#}", e))
+            })?;
+        crate::vrs::warn_skipped(py, &summary.skipped)?;
+        Ok(summary.results)
     }
 }
 
@@ -4111,11 +4164,9 @@ impl PyReadonlyRefgetStore {
     fn get_sequence(&self, digest: &str) -> PyResult<PySequenceRecord> {
         let digest = strip_sq_prefix(digest);
         self.store
-            .get_sequence(digest.as_bytes())
-            .map(|record| PySequenceRecord::from(record.clone()))
-            .map_err(|e| {
-                pyo3::exceptions::PyKeyError::new_err(format!("Sequence not found: {} ({})", digest, e))
-            })
+            .get_sequence(digest)
+            .map(PySequenceRecord::from)
+            .map_err(|e| read_error(self.store.sequence_view(digest).is_some(), digest, e))
     }
 
     /// Retrieve a sequence by collection digest and name.
@@ -4129,10 +4180,8 @@ impl PyReadonlyRefgetStore {
             .get_sequence_by_name(collection_digest, sequence_name)
             .map(PySequenceRecord::from)
             .map_err(|e| {
-                pyo3::exceptions::PyKeyError::new_err(format!(
-                    "Sequence '{}' not found in collection {} ({})",
-                    sequence_name, collection_digest, e
-                ))
+                let known = self.store.member_by_name(collection_digest, sequence_name).is_ok();
+                read_error(known, &format!("'{sequence_name}' in collection {collection_digest}"), e)
             })
     }
 
@@ -4203,11 +4252,8 @@ impl PyReadonlyRefgetStore {
     }
 
     /// Resolve a sequence alias and return the loaded sequence record.
-    fn get_sequence_by_alias(&self, namespace: &str, alias: &str) -> Option<PySequenceRecord> {
-        self.store
-            .get_sequence_by_alias(namespace, alias)
-            .ok()
-            .map(|record| PySequenceRecord::from(record.clone()))
+    fn get_sequence_by_alias(&self, namespace: &str, alias: &str) -> PyResult<Option<PySequenceRecord>> {
+        sequence_by_alias(&self.store, namespace, alias)
     }
 
     /// Reverse lookup: find all aliases pointing to this sequence digest.

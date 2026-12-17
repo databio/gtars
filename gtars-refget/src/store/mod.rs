@@ -153,7 +153,7 @@ mod nofs_tests {
 
         assert_eq!(store.mode, StorageMode::Encoded);
 
-        store.disable_encoding();
+        store.disable_encoding().unwrap();
         assert_eq!(store.mode, StorageMode::Raw);
         store.enable_encoding().unwrap();
         assert_eq!(store.mode, StorageMode::Encoded);
@@ -465,7 +465,7 @@ pub struct StoreStats {
     /// Number of sequences whose bytes are currently held in RAM (loaded).
     /// Structurally always 0 for a disk-backed store: importing drops each
     /// sequence's bytes after handing them off to be written (see
-    /// `add_sequence_record_deferred_write`). Only an on-demand fetch loads
+    /// `add_stored_sequence_deferred_write`). Only an on-demand fetch loads
     /// them again.
     pub n_sequences_in_memory: usize,
     /// Total number of collections (loaded or not)

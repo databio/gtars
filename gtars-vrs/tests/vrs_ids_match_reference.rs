@@ -216,20 +216,20 @@ fn check_every_vcf_path(version: VrsVersion, id_column: usize) {
     };
 
     let mut out = Vec::new();
-    compute_vrs_ids_streaming(&mut store, &collection, vcf, version, |r| out.push(r)).unwrap();
+    compute_vrs_ids_streaming(&mut store, &collection, vcf, version, false, |r| out.push(r)).unwrap();
     check("streaming", out);
 
     let store = store.into_readonly();
     let mut out = Vec::new();
-    compute_vrs_ids_streaming_readonly(&store, &names, vcf, version, |r| out.push(r)).unwrap();
+    compute_vrs_ids_streaming_readonly(&store, &names, vcf, version, false, |r| out.push(r)).unwrap();
     check("streaming_readonly", out);
 
     let mut out = Vec::new();
-    compute_vrs_ids_parallel_encoded(&store, &names, vcf, 4, version, |r| out.push(r)).unwrap();
+    compute_vrs_ids_parallel_encoded(&store, &names, vcf, 4, version, false, |r| out.push(r)).unwrap();
     check("parallel", out);
 
     let mut out = Vec::new();
-    compute_vrs_ids_parallel_bgzf_encoded_with_sink(&store, &names, bgz, 4, version, |r| {
+    compute_vrs_ids_parallel_bgzf_encoded_with_sink(&store, &names, bgz, 4, version, false, |r| {
         out.push(r)
     })
     .unwrap();
