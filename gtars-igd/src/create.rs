@@ -114,11 +114,9 @@ pub fn create_igd_f(output_path: &String, filelist: &String, db_output_name: &St
         let mut paths = Vec::new();
         if let Ok(file) = File::open(filelist) {
             let reader = BufReader::new(file);
-            #[allow(clippy::manual_flatten)] // just a little clearer whats going on, so its ok.
             for line in reader.lines() {
-                if let Ok(path) = line {
-                    paths.push(PathBuf::from(path.trim()));
-                }
+                let line = line.unwrap_or_else(|e| panic!("Failed to read {filelist}: {e}"));
+                paths.push(PathBuf::from(line.trim()));
             }
         }
         paths
@@ -131,15 +129,8 @@ pub fn create_igd_f(output_path: &String, filelist: &String, db_output_name: &St
         let mut paths: Vec<PathBuf> = Vec::new();
 
         for line in reader.lines() {
-            match line {
-                Ok(line) => {
-                    let path = PathBuf::from(line);
-                    paths.push(path);
-                }
-                Err(e) => {
-                    eprintln!("Error reading line: {}", e);
-                }
-            }
+            let line = line.unwrap_or_else(|e| panic!("Failed to read file list: {e}"));
+            paths.push(PathBuf::from(line));
         }
         paths
     } else {

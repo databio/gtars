@@ -9,6 +9,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write as IoWrite};
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use byteorder::{LittleEndian, ReadBytesExt};
 use gtars_core::consts::{BED_FILE_EXTENSION, GZ_FILE_EXTENSION};
 use gtars_core::models::RegionSet;
@@ -188,25 +189,22 @@ impl Igd {
     }
 
     /// Build an IGD from an explicit list of BED file paths.
+    ///
+    /// Returns an error if any file cannot be opened or read to the end.
     pub fn from_bed_files(paths: impl IntoIterator<Item = PathBuf>) -> anyhow::Result<Self> {
         let mut igd = Igd::new();
         let mut file_infos: Vec<FileInfo> = Vec::new();
 
         for bed_path in paths {
-            let reader = match get_dynamic_reader(&bed_path) {
-                Ok(r) => r,
-                Err(_) => continue,
-            };
+            let reader = get_dynamic_reader(&bed_path)?;
             let mut count: u32 = 0;
             let mut total_width: u64 = 0;
             let mut has_valid_line = false;
             let file_idx = file_infos.len();
 
             for line in reader.lines() {
-                let line = match line {
-                    Ok(l) => l,
-                    Err(_) => continue,
-                };
+                // Stop here: a reader can return the same error forever
+                let line = line.with_context(|| format!("Failed to read file: {:?}", bed_path))?;
                 if let Some((chrom, start, end, score)) = Self::parse_bed_line(&line) {
                     has_valid_line = true;
                     if start >= 0 {
@@ -1029,6 +1027,17 @@ mod tests {
         let mut hits = vec![0u64; 1];
         let n = igd.count_overlaps("chrZ", 100, 200, 1, &mut hits);
         assert_eq!(n, 0);
+    }
+
+    #[rstest::rstest]
+    #[timeout(std::time::Duration::from_secs(10))]
+    fn test_igd_from_cut_gzip_is_an_error() {
+        let gz = fs::read(test_data_dir().join("6b2e163a1d4319d99bd465c6c78a9741.bed.gz")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("cut.bed.gz"), &gz[..gz.len() / 2]).unwrap();
+
+        let err = Igd::from_bed_dir(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("cut.bed.gz"), "{err}");
     }
 
     #[test]

@@ -7,6 +7,19 @@ use gtars_core::consts::{BED_FILE_EXTENSION, GZ_FILE_EXTENSION};
 use gtars_core::models::RegionSet;
 use gtars_igd::igd::Igd;
 
+/// Read one path per line, skipping blank lines. Stops at the first read
+/// error, because a reader can return the same error forever.
+fn read_path_list(reader: impl BufRead) -> io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for line in reader.lines() {
+        let line = line?;
+        if !line.trim().is_empty() {
+            paths.push(PathBuf::from(line.trim()));
+        }
+    }
+    Ok(paths)
+}
+
 /// Resolve a filelist argument into a list of BED file paths.
 ///
 /// Supports three input modes (matching legacy `create_igd_f` behavior):
@@ -16,22 +29,11 @@ use gtars_igd::igd::Igd;
 fn resolve_bed_paths(filelist: &str) -> Result<Vec<PathBuf>, String> {
     if filelist.ends_with(".txt") {
         let file = fs::File::open(filelist).map_err(|e| e.to_string())?;
-        let reader = BufReader::new(file);
-        Ok(reader
-            .lines()
-            .filter_map(|l| l.ok())
-            .map(|l| PathBuf::from(l.trim()))
-            .filter(|p| !p.as_os_str().is_empty())
-            .collect())
+        read_path_list(BufReader::new(file))
+            .map_err(|e| format!("Failed to read file list: {filelist}: {e}"))
     } else if filelist == "-" || filelist == "stdin" {
-        let stdin = io::stdin();
-        let reader = BufReader::new(stdin.lock());
-        Ok(reader
-            .lines()
-            .filter_map(|l| l.ok())
-            .map(|l| PathBuf::from(l.trim()))
-            .filter(|p| !p.as_os_str().is_empty())
-            .collect())
+        read_path_list(io::stdin().lock())
+            .map_err(|e| format!("Failed to read file list: {filelist}: {e}"))
     } else {
         let mut paths: Vec<PathBuf> = Vec::new();
         for entry in fs::read_dir(filelist).map_err(|e| e.to_string())? {

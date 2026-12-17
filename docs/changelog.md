@@ -30,6 +30,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `enable_encoding` and `disable_encoding` raise an error for a store on disk that holds sequences
 - `get_sequence` and `get_sequence_by_name` raise an error, instead of returning `NULL`, when the store has the sequence but cannot read its bytes
 
+### Compressed input
+- `gtars uniwig --streaming` and the WASM streaming BED parser now read all of a bgzip file. Before, they stopped after the first block (about 65 kB of text) and still reported success, so recompute any track made from a bgzip file with `--streaming`. `load_mane_summary` had the same fault and missed MANE flags. Plain text and ordinary gzip files were not affected
+- `AutoDecompressWriter` and `ingest_cdot` (`gtars-refget`) now read bgzip files, which they used to refuse with an error
+
+### BED files (`gtars-core`)
+- A mistake in the first line of a BED file, such as `chr1 1O0 200`, is now an error, as it is on any other line. Before, the line was taken for a column header and the region was dropped. A first line without `#` counts as a header only if neither its start nor its end column is a number
+
+### IGD (`gtars-igd`)
+- Building an IGD now stops with an error that names the file if a BED file or file list cannot be opened or read to the end, such as a gzip file that was cut short. Before, a file that could not be opened was left out silently, and a read error made `gtars igd create` run forever
+
 ### Transcripts (`gtars-refget`)
 - A gene symbol now resolves to the exact MANE Select transcript. Before, every version of a transcript counted as MANE Select, and so did MANE Plus Clinical transcripts, so a name such as `KRAS:c.35G>A` could use another transcript and give a wrong position or VRS ID. Rebuild `.reftx` files made with `load_mane_summary`. HGVS names that give a transcript accession were not affected
 - A gene whose exact MANE Select version is not in the transcript file is now reported as having no MANE Select transcript, instead of using another version
