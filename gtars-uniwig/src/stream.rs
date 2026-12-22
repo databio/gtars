@@ -5,6 +5,8 @@
 //! Input is processed line-by-line via BufRead for efficient I/O; output is
 //! buffered through BufWriter for batched syscalls.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -131,6 +133,8 @@ pub struct UniwigStreamProcessor {
     chrom_sizes: HashMap<String, u32>,
     output_records: Vec<CountRecord>,
     max_gap: i64, // gap-fill threshold: 0=sparse, N>0=fill gaps<=N, -1=fully dense
+    held_ends: BinaryHeap<Reverse<(i32, i32)>>, // CountType::End: (end, score) not counted yet
+    held_chrom: String,                         // chromosome of held_ends
 }
 
 impl UniwigStreamProcessor {
@@ -150,6 +154,8 @@ impl UniwigStreamProcessor {
             chrom_sizes,
             output_records: Vec::new(),
             max_gap: 0,
+            held_ends: BinaryHeap::new(),
+            held_chrom: String::new(),
         }
     }
 
@@ -173,7 +179,40 @@ impl UniwigStreamProcessor {
     }
 
     /// Process a single BED record through the streaming algorithm.
+    ///
+    /// Input is sorted by start, so ends are not in order when widths differ. An end is
+    /// held back until no later record can end before it.
     fn process_record(&mut self, record: BedRecord) {
+        if self.count_type != CountType::End {
+            self.count_record(record);
+            return;
+        }
+        if self.held_chrom != record.chrom {
+            self.count_held_ends(i32::MAX);
+            self.held_chrom = record.chrom;
+        }
+        self.held_ends.push(Reverse((record.end, record.score)));
+        self.count_held_ends(record.start);
+    }
+
+    /// Count the held ends up to and including `limit`, in ascending order.
+    fn count_held_ends(&mut self, limit: i32) {
+        while let Some(&Reverse((end, score))) = self.held_ends.peek() {
+            if end > limit {
+                break;
+            }
+            self.held_ends.pop();
+            self.count_record(BedRecord {
+                chrom: self.held_chrom.clone(),
+                start: end,
+                end,
+                score,
+            });
+        }
+    }
+
+    /// Add one record to the count window. Records must come in window order.
+    fn count_record(&mut self, record: BedRecord) {
         // Determine the count window for this record
         let (window_start, window_end) = match self.count_type {
             CountType::Start => {
@@ -377,6 +416,7 @@ impl UniwigStreamProcessor {
 
     /// Finalizes last chromosome, returns all un-drained records. Consumes self.
     pub fn finish(mut self) -> Result<Vec<CountRecord>, String> {
+        self.count_held_ends(i32::MAX);
         self.finalize_current_chromosome();
         Ok(self.output_records)
     }
