@@ -147,6 +147,19 @@ fn run(
     output: &str,
     threads: i32,
 ) -> String {
+    run_scaled(dir, reads, count, smooth, output, threads, 1.0)
+}
+
+/// `run`, with every count divided by `scale`.
+fn run_scaled(
+    dir: &Path,
+    reads: &[Read],
+    count: &str,
+    smooth: usize,
+    output: &str,
+    threads: i32,
+    scale: f32,
+) -> String {
     let bam = dir.join("reads.bam");
     let sizes = dir.join("chrom.sizes");
     write_bam(&bam, reads);
@@ -167,7 +180,7 @@ fn run(
         1,
         false,
         count == "shift",
-        1.0,
+        scale,
         "fixed",
     )
     .unwrap();
@@ -210,16 +223,18 @@ fn read_bedgraph(text: &str) -> Vec<Vec<f32>> {
         .collect()
 }
 
+/// Where Tn5 cut: 4 bases into a forward read, 5 bases back from the end of a reverse one.
+fn cut(read: &Read) -> usize {
+    if read.flags & 16 != 0 {
+        read.end - 5
+    } else {
+        read.start + 4
+    }
+}
+
 #[test]
 fn every_shifted_cut_is_counted() {
     let reads = reads();
-    let cut = |r: &Read| {
-        if r.flags & 16 != 0 {
-            r.end - 5
-        } else {
-            r.start + 4
-        }
-    };
     let out_of_order = reads
         .windows(2)
         .filter(|w| w[0].chrom == w[1].chrom && cut(&w[1]) < cut(&w[0]))
@@ -239,6 +254,37 @@ fn every_shifted_cut_is_counted() {
             }
         }
     }
+}
+
+/// PEPATAC calls peaks on the BED of cuts and shows the bigWig of the same cuts, so the
+/// two must hold the same cuts. The bigWig used to lose the ones that came out of order.
+#[test]
+fn cut_bed_and_bigwig_hold_the_same_cuts() {
+    let reads = reads();
+    let dir = tempfile::tempdir().unwrap();
+    let bed = fs::read_to_string(run(dir.path(), &reads, "shift", 25, "bed", 3)).unwrap();
+    let mut from_bed: Vec<Vec<f32>> = CHROMS.iter().map(|c| vec![0.0; c.1]).collect();
+    for line in bed.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        let chrom = CHROMS.iter().position(|c| c.0 == f[0]).unwrap();
+        // Each row is the cut with 25 bases on either side
+        from_bed[chrom][f[2].parse::<usize>().unwrap() - 25] += 1.0;
+    }
+    assert_eq!(bed.lines().count(), reads.len());
+
+    let track = read_bigwig(&run(dir.path(), &reads, "shift", 0, "bw", 3));
+    assert_eq!(track, from_bed);
+}
+
+/// Scaling divides every count and must not drop or merge any.
+#[test]
+fn scaled_track_keeps_every_cut() {
+    let reads = reads();
+    let dir = tempfile::tempdir().unwrap();
+    let track = read_bigwig(&run_scaled(dir.path(), &reads, "shift", 0, "bw", 3, 4.0));
+    let mut want = pile(&reads, 0, cut);
+    want.iter_mut().flatten().for_each(|count| *count /= 4.0);
+    assert_eq!(track, want);
 }
 
 #[test]
