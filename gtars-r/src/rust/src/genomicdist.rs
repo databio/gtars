@@ -970,11 +970,12 @@ pub fn r_calc_partitions(
         with_partitions!(partition_ptr, pl, {
             let result = calc_partitions(rs, pl, bp_proportion);
             let names: Vec<String> = result.counts.iter().map(|(n, _)| n.clone()).collect();
-            let counts: Vec<i32> = result.counts.iter().map(|(_, c)| *c as i32).collect();
+            // f64 instead of i32: counts of base pairs can exceed i32::MAX
+            let counts: Vec<f64> = result.counts.iter().map(|(_, c)| *c as f64).collect();
             Ok(list!(
                 partition = names,
                 count = counts,
-                total = result.total as i32
+                total = result.total as f64
             ))
         })
     })

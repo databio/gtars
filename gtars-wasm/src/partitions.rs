@@ -163,16 +163,17 @@ impl JsPartitionList {
 
 // ── Free functions ──────────────────────────────────────────────────
 
+// Counts are f64, the number type of JavaScript
 #[derive(Serialize)]
 struct PartitionCountEntry {
     name: String,
-    count: u32,
+    count: f64,
 }
 
 #[derive(Serialize)]
 struct PartitionResultJs {
     partitions: Vec<PartitionCountEntry>,
-    total: u32,
+    total: f64,
 }
 
 #[derive(Serialize)]
@@ -198,9 +199,12 @@ pub fn js_calc_partitions(
         partitions: result
             .counts
             .into_iter()
-            .map(|(name, count)| PartitionCountEntry { name, count })
+            .map(|(name, count)| PartitionCountEntry {
+                name,
+                count: count as f64,
+            })
             .collect(),
-        total: result.total,
+        total: result.total as f64,
     };
 
     serde_wasm_bindgen::to_value(&js_result).map_err(|e| e.into())

@@ -451,7 +451,7 @@ impl PyRegionSet {
         self.regionset.get_max_end_per_chr()
     }
 
-    fn get_nucleotide_length(&self) -> u32 {
+    fn get_nucleotide_length(&self) -> u64 {
         self.regionset.nucleotides_length()
     }
 
