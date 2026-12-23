@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Coverage tracks (`gtars-uniwig`)
 - `gtars uniwig` now counts every read when the counted positions are not in read order. Before, it skipped any position lower than an earlier one, so BAM `shift` bigWigs were too low (5-23% of cuts were missing in the real samples checked). BAM `end` and `core` tracks, and `--streaming` with `-u end`, were wrong when read or region lengths differ. Recompute those tracks. Cut sites written as BED, `start` counts and other BED input were not affected. A BAM file that is not sorted by coordinate is now an error for these counts
 
+### Library complexity (`gtars-uniwig`)
+- `gtars uniwig bamqc --duplicate-counts <file>` also writes how many reads were seen once, twice and so on. `preseq lc_extrap -H` can start from that file instead of reading the BAM again. Single-end reads are copies when they share a start, as with `preseq lc_extrap -B`. Paired-end data is counted by whole fragments, as with `preseq lc_extrap -B -P`
+
 ### RefgetStore (`gtars-refget`)
 - Fix sequences of one or two letters that read back wrong (#285). gtars used to work out from the number of bytes whether a sequence was packed, which fails when the packed form is as long as the letters: one-letter DNA and one- or two-letter protein. No published store is known to hold wrong bytes, because the FASTA import never guessed
 - Breaking: a `SequenceRecord` always holds the plain letters of its sequence, whatever the mode of the store it came from. `get_sequence`, `get_sequence_by_name`, `get_collection`, `iter_sequences` and `iter_collections` unpack loaded sequences, so use `sequence_view`, `member_by_name`, `collection_members` or `is_sequence_loaded` when you need only metadata. `loaded_bytes` still returns the stored form

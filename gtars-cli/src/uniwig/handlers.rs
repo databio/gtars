@@ -1,10 +1,10 @@
 use clap::ArgMatches;
 
-use gtars_uniwig::bamqc::{run_bam_qc, run_bam_qc_parallel};
+use gtars_uniwig::bamqc::{run_bam_qc, run_bam_qc_parallel, write_duplicate_counts};
 use gtars_uniwig::stream::{CountType, OutputFormat, read_chrom_sizes, uniwig_streaming};
 use gtars_uniwig::uniwig_main;
 use std::fs::File;
-use std::io::{self, BufReader, Cursor, Read, Write};
+use std::io::{self, BufReader, BufWriter, Cursor, Read, Write};
 use std::path::Path;
 
 use super::cli::BAMQC_SUBCMD;
@@ -30,6 +30,17 @@ fn handle_bamqc(matches: &ArgMatches) {
 
     match result {
         Ok(result) => {
+            if let Some(path) = matches.get_one::<String>("duplicate-counts") {
+                let written = File::create(path).and_then(|f| {
+                    let mut w = BufWriter::new(f);
+                    write_duplicate_counts(&result.duplicate_counts, &mut w)?;
+                    w.flush()
+                });
+                if let Err(e) = written {
+                    eprintln!("Error writing the duplicate counts {}: {}", path, e);
+                    std::process::exit(1);
+                }
+            }
             println!("BAM QC completed successfully.");
             println!("  Total read pairs: {}", result.total_reads);
             println!("  Distinct read pairs: {}", result.distinct);

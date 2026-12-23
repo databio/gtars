@@ -532,3 +532,82 @@ fn test_min_mapq_paired_end() {
     assert_eq!(encode.total_reads, 2, "{encode:?}");
     assert_eq!(encode.m1, 2, "{encode:?}");
 }
+
+/// Single-end reads are copies when they share a start, as `preseq -B` counts
+/// them: primary mapped reads, on every chromosome, at any MAPQ.
+#[test]
+fn test_duplicate_counts_single_end_by_start() {
+    let header = nuclear_and_mito_header();
+    let read = |ref_id, pos, flags| ReadSpec {
+        name: leak_name(&format!("r{ref_id}_{pos}_{flags}")),
+        ref_id,
+        pos,
+        flags,
+        mate: None,
+        template_length: 0,
+    };
+    let specs = [
+        read(0, 10, 0),
+        read(0, 10, 0),
+        read(0, 10, 0x10), // reverse strand, same start: a copy to preseq
+        read(0, 10, 0x100), // secondary
+        read(0, 20, 0),
+        read(1, 20, 0),
+        read(1, 20, 0),
+    ];
+    let records: Vec<RecordBuf> = specs.iter().map(|s| build_record_with_mapq(s, 5)).collect();
+    let (_dir, bam_path) = write_indexed_bam(&header, &records);
+
+    let expected = [(1, 1), (2, 1), (3, 1)].into_iter().collect();
+    let serial = compute_bam_qc(&bam_path, 30).expect("compute_bam_qc");
+    let parallel = compute_bam_qc_parallel(&bam_path, 2, 30).expect("compute_bam_qc_parallel");
+    assert_eq!(serial.duplicate_counts, expected);
+    assert_eq!(parallel.duplicate_counts, expected);
+}
+
+/// Paired reads; a build_record read spans 4 bases.
+fn paired_reads(specs: &[(&str, usize, u16, i32)]) -> Vec<RecordBuf> {
+    specs
+        .iter()
+        .map(|&(name, pos, flags, template_length)| {
+            build_record(&ReadSpec { name: leak_name(name), ref_id: 0, pos, flags, mate: Some((0, 1)), template_length })
+        })
+        .collect()
+}
+
+/// Two pairs are copies only when both ends match, as `preseq -B -P` counts
+/// them. All three pairs here share the start of read 1.
+#[test]
+fn test_duplicate_counts_paired_end_needs_both_ends() {
+    let records = paired_reads(&[
+        ("a", 100, 99, 200), ("b", 100, 99, 200), ("c", 100, 99, 150),
+        ("c", 246, 147, -150), ("a", 296, 147, -200), ("b", 296, 147, -200),
+    ]);
+    let (_dir, bam_path) = write_indexed_bam(&two_chrom_header(), &records);
+    let expected = [(1, 1), (2, 1)].into_iter().collect();
+    let serial = compute_bam_qc(&bam_path, 0).expect("compute_bam_qc");
+    let parallel = compute_bam_qc_parallel(&bam_path, 2, 0).expect("compute_bam_qc_parallel");
+    assert_eq!(serial.duplicate_counts, expected);
+    assert_eq!(parallel.duplicate_counts, expected);
+}
+
+/// One fragment read in both orientations (99/147 and 163/83) is two copies,
+/// and each pair counts once.
+#[test]
+fn test_duplicate_counts_ignore_which_mate_is_read_1() {
+    let records = paired_reads(&[
+        ("a", 100, 99, 200), ("b", 100, 163, 200), ("a", 296, 147, -200), ("b", 296, 83, -200),
+    ]);
+    let (_dir, bam_path) = write_indexed_bam(&two_chrom_header(), &records);
+    let result = compute_bam_qc(&bam_path, 0).expect("compute_bam_qc");
+    assert_eq!(result.duplicate_counts, [(2, 1)].into_iter().collect());
+}
+
+/// A mate outside a proper pair stands alone.
+#[test]
+fn test_duplicate_counts_lone_mates_stand_alone() {
+    let records = paired_reads(&[("a", 100, 65, 0), ("b", 100, 65, 0), ("c", 400, 65, 0), ("a", 700, 129, 0)]);
+    let (_dir, bam_path) = write_indexed_bam(&two_chrom_header(), &records);
+    let result = compute_bam_qc(&bam_path, 0).expect("compute_bam_qc");
+    assert_eq!(result.duplicate_counts, [(1, 2), (2, 1)].into_iter().collect());
+}

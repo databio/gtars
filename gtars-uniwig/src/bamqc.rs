@@ -1,10 +1,15 @@
 use noodles::bam;
+use noodles::sam::alignment::Record as _;
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+
+/// Copies -> how many different reads (single-end) or fragments (paired-end)
+/// were seen that many times.
+pub type DuplicateCounts = BTreeMap<u64, u64>;
 
 /// True if the read has a present MAPQ below `min_mapq`. A missing MAPQ (the
 /// 255 sentinel, which noodles surfaces as `None`) is treated as passing, as
@@ -24,6 +29,12 @@ pub struct BamQcResult {
     pub nrf: f64,
     pub pbc1: f64,
     pub pbc2: f64,
+    /// How often reads or fragments were seen once, twice and so on, over all
+    /// primary mapped reads. Two single-end reads are copies when they start at
+    /// the same position, as `preseq lc_extrap -B` counts them. Two read pairs
+    /// are copies only when both ends match, as `preseq lc_extrap -B -P` counts
+    /// them. Not filtered by MAPQ.
+    pub duplicate_counts: DuplicateCounts,
 }
 
 impl BamQcResult {
@@ -53,6 +64,67 @@ struct ChromResult {
     dup_count: u64,
     mito_reads: u64,
     is_paired: bool,
+    duplicate_counts: DuplicateCounts,
+}
+
+/// Counts copies over a coordinate-sorted chromosome, one start at a time.
+#[derive(Default)]
+struct CopyCounter {
+    start: i64,
+    /// Copies at `start`, by the end of the fragment; `None` for single-end
+    /// reads, which are compared by their start alone.
+    ends: HashMap<Option<i64>, u64>,
+    counts: DuplicateCounts,
+}
+
+impl CopyCounter {
+    fn add(&mut self, record: &bam::Record) {
+        let f = record.flags();
+        if f.is_unmapped() || f.is_secondary() {
+            return;
+        }
+        let Some(Ok(p)) = record.alignment_start() else { return };
+        let start = p.get() as i64;
+        let end = if !f.is_segmented() {
+            None
+        } else if f.is_properly_segmented() {
+            // The leftmost mate has the positive template length and speaks
+            // for the pair.
+            let tlen = record.template_length() as i64;
+            if tlen <= 0 {
+                return;
+            }
+            Some(start + tlen)
+        } else {
+            // A mate outside a proper pair stands alone.
+            match record.alignment_end() {
+                Some(Ok(e)) => Some(e.get() as i64 + 1),
+                _ => return,
+            }
+        };
+        if start != self.start {
+            self.close();
+            self.start = start;
+        }
+        *self.ends.entry(end).or_insert(0) += 1;
+    }
+
+    fn close(&mut self) {
+        for (_, copies) in self.ends.drain() {
+            *self.counts.entry(copies).or_insert(0) += 1;
+        }
+    }
+
+    fn finish(mut self) -> DuplicateCounts {
+        self.close();
+        self.counts
+    }
+}
+
+fn merge(into: &mut DuplicateCounts, from: &DuplicateCounts) {
+    for (&j, &c) in from {
+        *into.entry(j).or_insert(0) += c;
+    }
 }
 
 fn is_mitochondrial(chrom: &str) -> bool {
@@ -74,10 +146,12 @@ fn process_chromosome(
 
     let mut result = ChromResult::default();
     result.chrom = chrom.to_string();
+    let mut copies = CopyCounter::default();
 
     if is_mitochondrial(chrom) {
         for record_result in records {
             let record = record_result?;
+            copies.add(&record);
             if is_below_min_mapq(&record, min_mapq) {
                 continue;
             }
@@ -89,6 +163,7 @@ fn process_chromosome(
                 }
             }
         }
+        result.duplicate_counts = copies.finish();
         return Ok(result);
     }
 
@@ -97,6 +172,7 @@ fn process_chromosome(
 
     for record_result in records {
         let record = record_result?;
+        copies.add(&record);
 
         if is_below_min_mapq(&record, min_mapq) {
             continue;
@@ -157,6 +233,7 @@ fn process_chromosome(
         }
         result.num_pairs = joined_pairs;
     }
+    result.duplicate_counts = copies.finish();
 
     Ok(result)
 }
@@ -189,6 +266,8 @@ pub fn compute_bam_qc_parallel(
     let results: Vec<ChromResult> = pool.install(|| {
         chromosomes
             .par_iter()
+            // One chromosome per task: neighbours chr1, chr2... would share a thread.
+            .with_max_len(1)
             .filter_map(|chrom| {
                 match process_chromosome(bam_path, chrom, min_mapq) {
                     Ok(result) => Some(result),
@@ -206,8 +285,10 @@ pub fn compute_bam_qc_parallel(
     let mut m_distinct: u64 = 0;
     let mut m1: u64 = 0;
     let mut m2: u64 = 0;
+    let mut duplicate_counts = DuplicateCounts::new();
 
     for chrom_result in results {
+        merge(&mut duplicate_counts, &chrom_result.duplicate_counts);
         total_reads += chrom_result.total_reads;
         total_pairs += chrom_result.num_pairs;
         dup_count += chrom_result.dup_count;
@@ -250,6 +331,7 @@ pub fn compute_bam_qc_parallel(
         nrf,
         pbc1,
         pbc2,
+        duplicate_counts,
     })
 }
 
@@ -281,10 +363,12 @@ pub fn compute_bam_qc(bam_path: &Path, min_mapq: u8) -> Result<BamQcResult, Box<
     let mut m_distinct: u64 = 0;
     let mut m1: u64 = 0;
     let mut m2: u64 = 0;
+    let mut duplicate_counts = DuplicateCounts::new();
 
     for chrom in &chromosomes {
         match process_chromosome(bam_path, chrom, min_mapq) {
             Ok(chrom_result) => {
+                merge(&mut duplicate_counts, &chrom_result.duplicate_counts);
                 total_reads += chrom_result.total_reads;
                 total_pairs += chrom_result.num_pairs;
                 dup_count += chrom_result.dup_count;
@@ -330,6 +414,7 @@ pub fn compute_bam_qc(bam_path: &Path, min_mapq: u8) -> Result<BamQcResult, Box<
         nrf,
         pbc1,
         pbc2,
+        duplicate_counts,
     })
 }
 
@@ -353,6 +438,11 @@ pub fn write_bam_qc_tsv<W: Write>(result: &BamQcResult, writer: &mut W) -> Resul
         result.pbc2
     )?;
     Ok(())
+}
+
+/// Two columns, `copies<TAB>reads or fragments`: the input of `preseq lc_extrap -H`.
+pub fn write_duplicate_counts<W: Write>(counts: &DuplicateCounts, w: &mut W) -> std::io::Result<()> {
+    counts.iter().try_for_each(|(copies, n)| writeln!(w, "{copies}\t{n}"))
 }
 
 pub fn run_bam_qc(
