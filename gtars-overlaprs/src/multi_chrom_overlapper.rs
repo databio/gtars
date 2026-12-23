@@ -610,10 +610,10 @@ impl IntervalSetOps for MultiChromOverlapper<u32, ()> {
 
     fn jaccard(&self, other: &RegionSet) -> f64 {
         let self_by_chr = self.reduced_by_chr();
-        let self_bp: u32 = self_by_chr
+        let self_bp: u64 = self_by_chr
             .values()
             .flat_map(|rs| rs.iter())
-            .map(|r| r.end - r.start)
+            .map(|r| u64::from(r.width()))
             .sum();
         let b = other.reduce();
         let other_bp = b.nucleotides_length();
@@ -633,10 +633,10 @@ impl IntervalSetOps for MultiChromOverlapper<u32, ()> {
 
     fn coverage(&self, other: &RegionSet) -> f64 {
         let self_by_chr = self.reduced_by_chr();
-        let self_bp: u32 = self_by_chr
+        let self_bp: u64 = self_by_chr
             .values()
             .flat_map(|rs| rs.iter())
-            .map(|r| r.end - r.start)
+            .map(|r| u64::from(r.width()))
             .sum();
         if self_bp == 0 {
             return 0.0;
@@ -647,10 +647,10 @@ impl IntervalSetOps for MultiChromOverlapper<u32, ()> {
 
     fn overlap_coefficient(&self, other: &RegionSet) -> f64 {
         let self_by_chr = self.reduced_by_chr();
-        let self_bp: u32 = self_by_chr
+        let self_bp: u64 = self_by_chr
             .values()
             .flat_map(|rs| rs.iter())
-            .map(|r| r.end - r.start)
+            .map(|r| u64::from(r.width()))
             .sum();
         let b = other.reduce();
         let other_bp = b.nucleotides_length();
@@ -680,14 +680,14 @@ impl IntervalSetOps for MultiChromOverlapper<u32, ()> {
 fn intersect_bp(
     self_by_chr: &HashMap<String, Vec<Region>>,
     b_by_chr: &HashMap<String, Vec<Region>>,
-) -> u32 {
+) -> u64 {
     let mut chrs: Vec<&String> = self_by_chr.keys().collect();
     chrs.sort();
-    let mut total = 0u32;
+    let mut total = 0u64;
     for chr in chrs {
         if let Some(b_regions) = b_by_chr.get(chr.as_str()) {
             for r in sweep_intersect_chr(chr, &self_by_chr[chr], b_regions) {
-                total += r.end - r.start;
+                total += u64::from(r.width());
             }
         }
     }
@@ -1213,5 +1213,28 @@ mod tests {
         mco_dists.sort();
         rs_dists.sort();
         assert_eq!(mco_dists, rs_dists, "closest distances mismatch");
+    }
+
+    #[rstest]
+    fn test_jaccard_and_coverage_above_32_bits() {
+        let genome = |n_chroms| {
+            let regions = (1..=n_chroms).map(|i| make_region(&format!("chr{i}"), 0, 200_000_000));
+            RegionSet::from(regions.collect::<Vec<_>>())
+        };
+        let a = genome(25); // 5 billion bases
+        let b = genome(5);
+        let index = build_indexed_overlapper(&a, OverlapperType::AIList);
+
+        for fraction in [
+            a.jaccard(&b),
+            a.coverage(&b),
+            index.jaccard(&b),
+            index.coverage(&b),
+        ] {
+            assert!(
+                (fraction - 0.2).abs() < 1e-9,
+                "expected 0.2, got {fraction}"
+            );
+        }
     }
 }

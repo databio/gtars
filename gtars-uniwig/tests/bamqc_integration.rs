@@ -54,6 +54,7 @@ fn test_bamqc_tsv_output_format() {
         nrf: 0.8,
         pbc1: 0.888889,
         pbc2: 16.0,
+        ..Default::default()
     };
 
     let mut buffer = Cursor::new(Vec::new());
@@ -91,6 +92,7 @@ fn test_bamqc_metrics_calculation() {
         nrf: 1.0,
         pbc1: 1.0,
         pbc2: 100.0,
+        ..Default::default()
     };
 
     assert_eq!(result.dup_rate(), 0.0);
@@ -109,6 +111,7 @@ fn test_bamqc_with_mito() {
         nrf: 0.8,
         pbc1: 0.888889,
         pbc2: 16.0,
+        ..Default::default()
     };
 
     assert!((result.mito_rate() - 0.2).abs() < 0.001);

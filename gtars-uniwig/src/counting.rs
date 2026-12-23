@@ -8,6 +8,8 @@ use std::io;
 use std::io::{BufWriter, Write};
 
 use noodles::sam::alignment::record::Flags;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug)]
@@ -20,6 +22,64 @@ pub enum BAMRecordError {
 impl From<std::io::Error> for BAMRecordError {
     fn from(err: std::io::Error) -> Self {
         BAMRecordError::IoError(err)
+    }
+}
+
+/// Turns the positions of coordinate-sorted reads into ascending positions.
+///
+/// Reads arrive sorted by alignment start, but the position that is counted (a
+/// shifted cut, or an alignment end) is not in that order: a reverse read is cut
+/// near its end, so its cut can lie a whole read length (more for a spliced read)
+/// past the cut of the next forward read. The counting loops only move forward, so
+/// they need the positions in order.
+///
+/// `reads` yields `(floor, position)`, where `floor` is the lowest position that
+/// this read or any later read can have. A position is held back until the floor
+/// reaches it, so memory grows with the reads that overlap one place, not with the
+/// chromosome, and the order is right for any read length or shift.
+struct Ascending<I> {
+    reads: I,
+    held: BinaryHeap<Reverse<i32>>,
+    floor: i32,
+    finished: bool,
+}
+
+impl<I: Iterator<Item = (i32, i32)>> Ascending<I> {
+    fn new(reads: I) -> Self {
+        Ascending {
+            reads,
+            held: BinaryHeap::new(),
+            floor: i32::MIN,
+            finished: false,
+        }
+    }
+}
+
+impl<I: Iterator<Item = (i32, i32)>> Iterator for Ascending<I> {
+    type Item = i32;
+
+    fn next(&mut self) -> Option<i32> {
+        loop {
+            match self.held.peek() {
+                Some(&Reverse(position)) if self.finished || position <= self.floor => {
+                    self.held.pop();
+                    return Some(position);
+                }
+                None if self.finished => return None,
+                _ => {}
+            }
+            match self.reads.next() {
+                Some((floor, position)) => {
+                    assert!(
+                        floor >= self.floor,
+                        "the BAM file is not sorted by coordinate"
+                    );
+                    self.floor = floor;
+                    self.held.push(Reverse(position));
+                }
+                None => self.finished = true,
+            }
+        }
     }
 }
 
@@ -894,16 +954,34 @@ pub fn variable_start_end_counts_bam_to_bw(
         }
     };
 
-    let mut adjusted_start_site: i32 = match out_sel {
-        "start" => first_record.alignment_start().unwrap().unwrap().get() as i32,
-        "end" => first_record.alignment_end().unwrap().unwrap().get() as i32,
-        _ => {
-            writer.write_all(b"\n").unwrap();
-            writer.flush().unwrap();
-            drop(writer);
-            return Err(BAMRecordError::IncorrectSel); // Example error handling
-            //panic!("unknown output selection must be either 'start', 'end', 'core'")
-        }
+    if !matches!(out_sel, "start" | "end") {
+        writer.write_all(b"\n").unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        return Err(BAMRecordError::IncorrectSel);
+    }
+
+    // Alignment ends are not in read order when read lengths differ
+    let mut positions = Ascending::new(
+        std::iter::once(Ok(first_record))
+            .chain(records.by_ref())
+            .map(|record| {
+                let record = record.unwrap();
+                let start = record.alignment_start().unwrap().unwrap().get() as i32;
+                match out_sel {
+                    "start" => (start, start),
+                    // a read without aligned bases ends one base before its start
+                    _ => {
+                        let end = record.alignment_end().unwrap().unwrap().get() as i32;
+                        (start - 1, end)
+                    }
+                }
+            }),
+    );
+
+    let mut adjusted_start_site: i32 = match positions.next() {
+        Some(position) => position,
+        None => return Ok(()),
     };
 
     // Store original position before adjusting
@@ -919,22 +997,7 @@ pub fn variable_start_end_counts_bam_to_bw(
         coordinate_position += stepsize;
     }
 
-    for coord in records {
-        let coordinate_value: i32 = match out_sel {
-            "start" => coord.unwrap().alignment_start().unwrap().unwrap().get() as i32,
-            "end" => coord.unwrap().alignment_end().unwrap().unwrap().get() as i32,
-            _ => {
-                writer.write_all(b"\n").unwrap();
-                writer.flush().unwrap();
-                return Err(BAMRecordError::IncorrectSel);
-                //panic!("unknown output selection must be either 'start', 'end', 'core'")
-            }
-        };
-
-        // coordinate_value = coord.unwrap().alignment_start().unwrap().unwrap().get() as i32;
-
-        // Store original position before adjusting
-        let original_position = coordinate_value;
+    for original_position in positions {
         adjusted_start_site = (original_position - smoothsize).max(1);
 
         //eprintln!("coordinate_value {} adjusted start {}", coordinate_value, adjusted_start_site);
@@ -1052,7 +1115,8 @@ pub fn variable_core_counts_bam_to_bw(
     let mut count: i32 = 0;
     let mut prev_coordinate_value = 0;
     let mut bg_prev_coord: i32 = 0;
-    let mut collected_end_sites: Vec<i32> = Vec::new();
+    // Ends are not in read order when read lengths differ, so take the nearest first
+    let mut collected_end_sites: BinaryHeap<Reverse<i32>> = BinaryHeap::new();
 
     let first_record_option = records.next();
 
@@ -1106,7 +1170,12 @@ pub fn variable_core_counts_bam_to_bw(
             current_start_site = 1;
         }
 
-        collected_end_sites.push(new_end_site);
+        if new_end_site < current_end_site {
+            collected_end_sites.push(Reverse(current_end_site));
+            current_end_site = new_end_site;
+        } else {
+            collected_end_sites.push(Reverse(new_end_site));
+        }
 
         if current_start_site == prev_coordinate_value {
             continue;
@@ -1119,11 +1188,7 @@ pub fn variable_core_counts_bam_to_bw(
                     count = 0;
                 }
 
-                if collected_end_sites.last().is_none() {
-                    current_end_site = 0;
-                } else {
-                    current_end_site = collected_end_sites.remove(0)
-                }
+                current_end_site = collected_end_sites.pop().map_or(0, |Reverse(end)| end);
             }
 
             if count != prev_count {
@@ -1164,11 +1229,7 @@ pub fn variable_core_counts_bam_to_bw(
                 count = 0;
             }
 
-            if collected_end_sites.last().is_none() {
-                current_end_site = 0;
-            } else {
-                current_end_site = collected_end_sites.remove(0)
-            }
+            current_end_site = collected_end_sites.pop().map_or(0, |Reverse(end)| end);
         }
 
         if count != prev_count {
@@ -1303,7 +1364,7 @@ pub fn variable_shifted_bam_to_bw(
     let mut current_end_site: i32;
     let mut bg_prev_coord: i32 = 0; // keep track of which coordinate had a switch in count.
 
-    let mut collected_end_sites: Vec<i32> = Vec::new();
+    let mut collected_end_sites: VecDeque<i32> = VecDeque::new();
 
     let first_record_option = records.next();
 
@@ -1333,16 +1394,27 @@ pub fn variable_shifted_bam_to_bw(
         }
     };
 
-    let flags = first_record.flags();
+    // Shifting by strand takes the cuts out of read order: put them back in order
+    let mut cuts = Ascending::new(
+        std::iter::once(Ok(first_record))
+            .chain(records.by_ref())
+            .filter_map(|record| {
+                let record = record.unwrap();
+                // -1 converts the bam/sam 1 based start to the bedgraph 0 based start
+                let start_site = record.alignment_start().unwrap().unwrap().get() as i32 - 1;
+                let end_site = record.alignment_end().unwrap().unwrap().get() as i32;
+                let cut = get_shifted_pos(&record.flags(), start_site, end_site);
+                // The shifts are +4 and -5, so no later cut lies before start_site - 5.
+                // A window that ends before the chromosome starts covers no base
+                (cut + smoothsize >= 0).then_some((start_site - 5, cut))
+            }),
+    );
 
-    let start_site = first_record.alignment_start().unwrap().unwrap().get() as i32;
-
-    let end_site = first_record.alignment_end().unwrap().unwrap().get() as i32;
-
-    let shifted_pos = get_shifted_pos(&flags, start_site - 1, end_site); // we must shift the start position by -1 to convert bam/sam 1 based position to bedgraph 0 based pos
-
-    // Store original position before adjusting (shifted_pos is the actual cut position)
-    let original_position = shifted_pos;
+    // The actual cut position, before smoothing and clamping
+    let original_position = match cuts.next() {
+        Some(cut) => cut,
+        None => return Ok(()),
+    };
     let mut adjusted_start_site = (original_position - smoothsize).max(0); // 0-based for bedGraph
 
     // End site is based on original position, not clamped start
@@ -1354,29 +1426,18 @@ pub fn variable_shifted_bam_to_bw(
         coordinate_position += stepsize;
     }
 
-    for coord in records {
-        let unwrapped_coord = coord.unwrap().clone();
-        let flags = unwrapped_coord.flags();
-
-        let start_site = unwrapped_coord.alignment_start().unwrap().unwrap().get() as i32;
-
-        let end_site = unwrapped_coord.alignment_end().unwrap().unwrap().get() as i32;
-
-        let shifted_pos = get_shifted_pos(&flags, start_site - 1, end_site);
-
-        // Store original position before adjusting
-        let original_position = shifted_pos;
+    for original_position in cuts {
         adjusted_start_site = (original_position - smoothsize).max(0); // 0-based for bedGraph
 
         // End site is based on original position, not clamped start
         let new_end_site = (original_position + smoothsize + 1).min(chrom_size);
-        //println!("adjusted start site for new coord: {}", adjusted_start_site);
-        //println!("new endsite for new coord: {}", new_end_site);
 
+        // Cuts are ascending, so this only skips a cut that lies below the first position
+        // reported when stepsize > 1.
         if new_end_site < current_end_site || coordinate_position > adjusted_start_site {
             continue;
         } else {
-            collected_end_sites.push(new_end_site);
+            collected_end_sites.push_back(new_end_site);
         }
 
         count += 1.0;
@@ -1398,12 +1459,7 @@ pub fn variable_shifted_bam_to_bw(
                     count = 0.0;
                 }
 
-                if collected_end_sites.last().is_none() {
-                    current_end_site = 0;
-                } else {
-                    current_end_site = collected_end_sites.remove(0);
-                    //println!("new endsite deom deque: {}", current_end_site);
-                }
+                current_end_site = collected_end_sites.pop_front().unwrap_or(0);
             }
 
             if count != prev_count {
@@ -1449,11 +1505,7 @@ pub fn variable_shifted_bam_to_bw(
                 count = 0.0;
             }
 
-            if collected_end_sites.last().is_none() {
-                current_end_site = 0;
-            } else {
-                current_end_site = collected_end_sites.remove(0)
-            }
+            current_end_site = collected_end_sites.pop_front().unwrap_or(0);
         }
 
         if count != prev_count {

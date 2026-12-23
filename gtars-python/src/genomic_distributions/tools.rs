@@ -81,7 +81,7 @@ pub fn py_calc_partitions<'py>(
         gtars_genomicdist::calc_partitions(&rs.regionset, &partition_list.partition_list, bp_proportion);
     let dict = PyDict::new(py);
     let partitions: Vec<String> = result.counts.iter().map(|(name, _)| name.clone()).collect();
-    let counts: Vec<u32> = result.counts.iter().map(|(_, count)| *count).collect();
+    let counts: Vec<u64> = result.counts.iter().map(|(_, count)| *count).collect();
     dict.set_item("partition", partitions)?;
     dict.set_item("count", counts)?;
     dict.set_item("total", result.total)?;

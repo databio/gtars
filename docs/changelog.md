@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `encode_vcf` takes `EncodeOptions` with the zstd level and the number of threads, and `EncodeStats` names the chromosomes that are not in the collection. A VCF's chromosome is found in the collection by its exact name only: no `chr` is added or removed, and `MT` is not `chrM`. A mitochondrion whose `##contig` length is not the collection's is not matched, because UCSC's hg19 `chrM` is another sequence than GRCh38's.
 - Add the features `mmap` and `encode`, both on by default
 
+### Coverage tracks (`gtars-uniwig`)
+- `gtars uniwig` now counts every read when the counted positions are not in read order. Before, it skipped any position lower than an earlier one, so BAM `shift` bigWigs were too low (5-23% of cuts were missing in the real samples checked). BAM `end` and `core` tracks, and `--streaming` with `-u end`, were wrong when read or region lengths differ. Recompute those tracks. Cut sites written as BED, `start` counts and other BED input were not affected. A BAM file that is not sorted by coordinate is now an error for these counts
+
+### Library complexity (`gtars-uniwig`)
+- `gtars uniwig bamqc --duplicate-counts <file>` also writes how many reads were seen once, twice and so on. `preseq lc_extrap -H` can start from that file instead of reading the BAM again. Single-end reads are copies when they share a start, as with `preseq lc_extrap -B`. Paired-end data is counted by whole fragments, as with `preseq lc_extrap -B -P`
+
 ### RefgetStore (`gtars-refget`)
 - Fix sequences of one or two letters that read back wrong (#285). gtars used to work out from the number of bytes whether a sequence was packed, which fails when the packed form is as long as the letters: one-letter DNA and one- or two-letter protein. No published store is known to hold wrong bytes, because the FASTA import never guessed
 - Breaking: a `SequenceRecord` always holds the plain letters of its sequence, whatever the mode of the store it came from. `get_sequence`, `get_sequence_by_name`, `get_collection`, `iter_sequences` and `iter_collections` unpack loaded sequences, so use `sequence_view`, `member_by_name`, `collection_members` or `is_sequence_loaded` when you need only metadata. `loaded_bytes` still returns the stored form
@@ -66,6 +72,16 @@ Wrong input now raises an error, where it used to give a wrong VRS ID or drop a 
 - Breaking (Rust): that error is the new `BridgeError::UnknownTranscript`, in place of `ProviderError::NoManeTranscript`. A `TranscriptProvider` must return `TranscriptNotFound` from `get_chrom_accession` for a name it does not know
 - `compute_vrs_ids_parallel` now reports a bgzip VCF that is cut off in the first 18 bytes of a block. Before, it took the cut for the end of the file and lost the variants after it without a word
 - Say in the `compute_vrs_ids` docs that `pos` is 0-based: the VCF's POS minus 1
+
+### Totals of bases (`gtars-core`, `gtars-overlaprs`, `gtars-genomicdist`, `gtars-igd`, and the Python, WASM and R packages)
+gtars added up bases in 32 bits, so a total above 4.29 billion bases was wrong, without an error. Regions can overlap, so even a human BED file can go over that. Totals are now 64-bit. Recompute any stored mean width, nucleotide count or bases per partition from such a file.
+- `gtars-core`: fix `RegionSet::mean_region_width`, which came out too low, and `nucleotides_length`. Breaking (Rust): `nucleotides_length` returns `u64`, not `u32`
+- `gtars-core` and `gtars-overlaprs`: fix `jaccard`, `coverage` and `overlap_coefficient` for sets that cover more than 4.29 billion bases, which only a genome larger than human can reach
+- `gtars-genomicdist`: fix `calc_partitions` and `calc_expected_partitions` when they count bases. Counts of regions were right. Breaking (Rust): `PartitionResult` holds its `counts` and `total` as `u64`, not `u32`
+- `gtars-igd`: fix the average region size from `create_igd_f`, which was wrong for a BED file with more than 2.15 billion bases
+- Python: fix `RegionSet.mean_region_width`, `RegionSet.get_nucleotide_length`, and `calc_partitions` and `calc_expected_partitions` with `bp_proportion=True`. The type stub now says that `mean_region_width` returns a `float`
+- WASM: fix `nucleotidesLength`, which was negative above 2.15 billion bases, `meanRegionWidth`, `union_nucleotides` from `bulkUnionExcept`, and `calcPartitions` and `calcExpectedPartitions` when they count bases. All of them are still plain numbers
+- R: fix `calcPartitions` and `calcExpectedPartitions` with `bpProportion = TRUE`. `calcPartitions` was already wrong above 2.15 billion bases. Its `Freq` column and `total` attribute are now doubles, not integers
 
 ## [0.12.1] -- 2026-12-16
 

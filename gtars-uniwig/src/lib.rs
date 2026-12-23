@@ -921,6 +921,10 @@ fn process_bam(
                         continue;
                     }
 
+                    // start_end_counts needs ascending positions, and alignment ends are not
+                    // in read order when read lengths differ
+                    positions.sort_unstable();
+
                     // Use same counting algorithm as BED path
                     let count_result =
                         start_end_counts(&positions, current_chrom_size, smoothsize, stepsize);

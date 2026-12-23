@@ -41,6 +41,15 @@ fn create_bamqc_subcommand() -> Command {
                 .value_parser(clap::value_parser!(u8))
                 .default_value("0"),
         )
+        .arg(
+            Arg::new("duplicate-counts")
+                .long("duplicate-counts")
+                .value_name("FILE")
+                .help(
+                    "Also write how many reads were seen once, twice and so on, the input of \
+                     `preseq lc_extrap -H`. Paired-end data is counted by whole fragments",
+                ),
+        )
 }
 
 /// Creates the uniwig CLI Command object
