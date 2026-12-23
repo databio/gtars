@@ -523,15 +523,10 @@ impl RegionSet {
     /// Calculate mean region width for whole RegionSet
     ///
     pub fn mean_region_width(&self) -> f64 {
-        let sum: u32 = self
-            .regions
-            .iter()
-            .map(|region| region.end - region.start)
-            .sum();
-        let count: u32 = self.regions.len() as u32;
+        let mean = self.nucleotides_length() as f64 / self.regions.len() as f64;
 
         // must be f64 because python doesn't understand f32
-        ((sum as f64 / count as f64) * 100.0).round() / 100.0
+        (mean * 100.0).round() / 100.0
     }
 
     ///
@@ -604,14 +599,11 @@ impl RegionSet {
     }
 
     ///
-    /// Get total nucleotide count
+    /// Total width of all regions. Overlapping regions count more than once, so
+    /// this can be larger than the genome.
     ///
-    pub fn nucleotides_length(&self) -> u32 {
-        let mut total_count: u32 = 0;
-        for r in &self.regions {
-            total_count += r.width();
-        }
-        total_count
+    pub fn nucleotides_length(&self) -> u64 {
+        self.regions.iter().map(|r| u64::from(r.width())).sum()
     }
 
     ///
@@ -1668,6 +1660,20 @@ mod tests {
         let region_set = RegionSet::try_from(file_path.to_str().unwrap()).unwrap();
 
         assert_eq!(region_set.nucleotides_length(), 38)
+    }
+
+    #[rstest]
+    fn test_totals_above_32_bits() {
+        let region = |i| Region {
+            chr: "chr1".to_string(),
+            start: i,
+            end: i + 200_000_000,
+            rest: None,
+        };
+        let region_set = RegionSet::from((0..30).map(region).collect::<Vec<_>>());
+
+        assert_eq!(region_set.nucleotides_length(), 6_000_000_000);
+        assert_eq!(region_set.mean_region_width(), 200_000_000.0);
     }
 
     #[rstest]

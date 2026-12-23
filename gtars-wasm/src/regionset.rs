@@ -149,8 +149,9 @@ impl JsRegionSet {
     }
 
     #[wasm_bindgen(getter, js_name = "nucleotidesLength")]
-    pub fn nucleotides_length(&self) -> i32 {
-        self.region_set.nucleotides_length() as i32
+    pub fn nucleotides_length(&self) -> f64 {
+        // f64 because a u64 becomes a BigInt in JavaScript
+        self.region_set.nucleotides_length() as f64
     }
 
     #[wasm_bindgen(getter, js_name = "identifier")]
@@ -538,7 +539,7 @@ impl JsRegionSetList {
         #[derive(serde::Serialize)]
         struct BulkResult {
             union_regions: u32,
-            union_nucleotides: u32,
+            union_nucleotides: f64,
             except_unique: Vec<u32>,
         }
 
@@ -554,7 +555,7 @@ impl JsRegionSetList {
 
         let result = BulkResult {
             union_regions: full_union.len() as u32,
-            union_nucleotides: full_union.nucleotides_length() as u32,
+            union_nucleotides: full_union.nucleotides_length() as f64,
             except_unique,
         };
         serde_wasm_bindgen::to_value(&result).map_err(|e| e.into())

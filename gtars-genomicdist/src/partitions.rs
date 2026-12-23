@@ -372,9 +372,9 @@ pub struct PartitionList {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PartitionResult {
     /// (partition_name, count) pairs. Includes "intergenic" as the remainder.
-    pub counts: Vec<(String, u32)>,
+    pub counts: Vec<(String, u64)>,
     /// Total count (region count or bp count depending on mode).
-    pub total: u32,
+    pub total: u64,
 }
 
 /// A single row in the expected partition analysis.
@@ -526,13 +526,13 @@ fn calc_partitions_priority(query: &RegionSet, partitions: &PartitionList) -> Pa
     }
 
     // Count per partition
-    let mut counts: Vec<(String, u32)> = partitions
+    let mut counts: Vec<(String, u64)> = partitions
         .partitions
         .iter()
         .map(|(name, _)| (name.clone(), 0))
         .collect();
 
-    let mut intergenic_count: u32 = 0;
+    let mut intergenic_count: u64 = 0;
     for assignment in &assignments {
         match assignment {
             Some(pi) => counts[*pi].1 += 1,
@@ -541,7 +541,7 @@ fn calc_partitions_priority(query: &RegionSet, partitions: &PartitionList) -> Pa
     }
     counts.push(("intergenic".to_string(), intergenic_count));
 
-    let total = n as u32;
+    let total = n as u64;
     PartitionResult { counts, total }
 }
 
@@ -552,10 +552,10 @@ fn calc_partitions_priority(query: &RegionSet, partitions: &PartitionList) -> Pa
 /// R GenomicDistributions behavior (partitions are not mutually exclusive
 /// in bp mode — use region-count mode for exclusive assignment).
 fn calc_partitions_bp(query: &RegionSet, partitions: &PartitionList) -> PartitionResult {
-    let total_query_bp: u32 = query.regions.iter().map(|r| r.end - r.start).sum();
+    let total_query_bp = query.nucleotides_length();
 
-    let mut counts: Vec<(String, u32)> = Vec::new();
-    let mut assigned_bp: u32 = 0;
+    let mut counts: Vec<(String, u64)> = Vec::new();
+    let mut assigned_bp: u64 = 0;
 
     for (name, partition_rs) in &partitions.partitions {
         if partition_rs.regions.is_empty() {
@@ -566,14 +566,14 @@ fn calc_partitions_bp(query: &RegionSet, partitions: &PartitionList) -> Partitio
         let overlapper =
             MultiChromOverlapper::from_region_set(partition_rs.clone(), OverlapperType::AIList);
 
-        let mut partition_bp: u32 = 0;
+        let mut partition_bp: u64 = 0;
         for region in &query.regions {
             for iv in overlapper.find_overlaps_for_region(&region.chr, region.start, region.end) {
                 // Compute actual overlap width
                 let ol_start = region.start.max(iv.start);
                 let ol_end = region.end.min(iv.end);
                 if ol_end > ol_start {
-                    partition_bp += ol_end - ol_start;
+                    partition_bp += u64::from(ol_end - ol_start);
                 }
             }
         }
@@ -1019,9 +1019,9 @@ mod tests {
 
         let result = calc_partitions(&query, &pl, false);
 
-        let sum: u32 = result.counts.iter().map(|(_, c)| c).sum();
+        let sum: u64 = result.counts.iter().map(|(_, c)| c).sum();
         assert_eq!(sum, result.total);
-        assert_eq!(result.total, query.regions.len() as u32);
+        assert_eq!(result.total, query.regions.len() as u64);
     }
 
     // ── calc_partitions bp mode ───────────────────────────────────────
@@ -1036,11 +1036,11 @@ mod tests {
 
         let result = calc_partitions(&query, &pl, true);
 
-        let query_total_bp: u32 = query.regions.iter().map(|r| r.end - r.start).sum();
+        let query_total_bp = query.nucleotides_length();
         assert_eq!(result.total, query_total_bp);
 
         // Sum of partition bp should equal total (remainder fills the gap)
-        let sum_bp: u32 = result.counts.iter().map(|(_, c)| c).sum();
+        let sum_bp: u64 = result.counts.iter().map(|(_, c)| c).sum();
         assert_eq!(sum_bp, query_total_bp);
     }
 
@@ -1065,7 +1065,7 @@ mod tests {
         assert_eq!(result.total, 200);
 
         // Some bp should be promoter, some intergenic
-        let prom_bp: u32 = result
+        let prom_bp: u64 = result
             .counts
             .iter()
             .filter(|(n, _)| n.starts_with("promoter"))
@@ -1084,6 +1084,28 @@ mod tests {
             prom_bp + intergenic_bp,
             200,
             "Promoter + intergenic should sum to total"
+        );
+    }
+
+    #[rstest]
+    fn test_bp_mode_above_32_bits() {
+        let pl = PartitionList {
+            partitions: vec![(
+                "exon".to_string(),
+                make_regionset(vec![("chr1", 0, 200_000_000)]),
+            )],
+        };
+        // Region i sticks out of the partition by i bases
+        let query = make_regionset((0..30).map(|i| ("chr1", i, i + 200_000_000)).collect());
+        let result = calc_partitions(&query, &pl, true);
+
+        assert_eq!(result.total, 6_000_000_000);
+        assert_eq!(
+            result.counts,
+            vec![
+                ("exon".to_string(), 5_999_999_565),
+                ("intergenic".to_string(), 435),
+            ]
         );
     }
 
@@ -1293,7 +1315,7 @@ mod tests {
         // Query a region and verify it classifies
         let query = make_regionset(vec![("chr1", 500, 600)]);
         let result = calc_partitions(&query, &pl, false);
-        let sum: u32 = result.counts.iter().map(|(_, c)| c).sum();
+        let sum: u64 = result.counts.iter().map(|(_, c)| c).sum();
         assert_eq!(sum, 1);
     }
 

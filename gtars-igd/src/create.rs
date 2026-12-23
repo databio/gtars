@@ -211,7 +211,7 @@ pub fn create_igd_f(output_path: &String, filelist: &String, db_output_name: &St
     // og C code:
     //    int32_t *nr = calloc(n_files, sizeof(int32_t));
     //     double *avg = calloc(n_files, sizeof(double));
-    let mut avg: Vec<i32> = vec![0; n_files]; //Can we use arrays? Is this an array? no, can we put an array on files.
+    let mut avg: Vec<i64> = vec![0; n_files]; //Can we use arrays? Is this an array? no, can we put an array on files.
 
     let mut nr: Vec<i32> = vec![0; n_files];
 
@@ -265,7 +265,7 @@ pub fn create_igd_f(output_path: &String, filelist: &String, db_output_name: &St
                         if start >= 0 && end < 321000000 {
                             igd_add(&mut igd, &mut hash_table, ctg, start, end, va, ig);
                             nr[ig] += 1;
-                            avg[ig] += end - start;
+                            avg[ig] += i64::from(end - start);
                             //println!("DEBUG: after igd add");
                         }
                     }
@@ -336,7 +336,7 @@ pub fn create_igd_f(output_path: &String, filelist: &String, db_output_name: &St
             i,
             filename,
             nr[i],
-            avg[i] / nr[i]
+            avg[i] / i64::from(nr[i])
         );
         buffer.write_all((current_line).as_ref()).unwrap();
     }

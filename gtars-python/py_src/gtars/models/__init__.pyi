@@ -232,9 +232,9 @@ class RegionSet:
         """
         ...
 
-    def mean_region_width(self) -> int:
+    def mean_region_width(self) -> float:
         """
-        Mean width of the regions
+        Mean width of the regions, rounded to 2 decimals
         """
         ...
 
