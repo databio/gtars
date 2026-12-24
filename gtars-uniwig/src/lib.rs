@@ -1073,12 +1073,20 @@ fn process_bed_in_threads(
             .unwrap();
         let header = reader.read_header().unwrap();
 
+        // The shift knows nothing of the chromosome, so its length bounds the cut here.
+        let chrom_size = header
+            .reference_sequences()
+            .get(chromosome_string_cloned.as_bytes())
+            .map(|r| r.length().get() as i32)
+            .unwrap_or(i32::MAX);
+
         let mut records = reader.query(&header, &region).map(Box::new).unwrap();
 
         match bam_to_bed_no_counts(
             &mut records,
             smoothsize_cloned,
             &chromosome_string_cloned,
+            chrom_size,
             write_fd,
         ) {
             Ok(_) => {

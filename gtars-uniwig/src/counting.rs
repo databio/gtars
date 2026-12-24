@@ -1254,15 +1254,31 @@ pub fn variable_core_counts_bam_to_bw(
     Ok(())
 }
 
+/// Whether a shifted cut sits on a real base of a chromosome of this length.
+///
+/// A chromosome holds positions `0 .. chrom_size - 1`. The Tn5 shift in [`get_shifted_pos`] knows
+/// nothing of the chromosome, so a forward read in the last bases of a contig gives a cut at or past
+/// its length, and a reverse read ending in its first bases gives a negative one.
+pub fn cut_is_placeable(shifted_pos: i32, chrom_size: i32) -> bool {
+    shifted_pos >= 0 && shifted_pos < chrom_size
+}
+
 /// Though this is in the counting.rs file because it shares code with other counting functions, this simply reports the
 /// shifted sequence reads to a bed file.
 /// Ported from bamSitesToWig.py found in PEPATAC
+///
+/// A cut the shift puts off the chromosome (see [`cut_is_placeable`]) sits on no real base: no
+/// bigWig can hold it, and its row would leave the chromosome. It is skipped, counted and reported,
+/// and the count is returned. The window of every other cut is written whole, even where it runs
+/// past an end, because readers take the cut back out of the row as `end - smoothsize`.
 pub fn bam_to_bed_no_counts(
     records: &mut Box<Query<noodles::bgzf::reader::Reader<std::fs::File>>>,
     smoothsize: i32,
     chromosome_name: &String,
+    chrom_size: i32,
     write_fd: Arc<Mutex<PipeWriter>>,
-) -> Result<(), BAMRecordError> {
+) -> Result<u64, BAMRecordError> {
+    let mut unplaceable: u64 = 0;
     let mut write_lock = write_fd.lock().unwrap(); // Acquire lock for writing
     let mut writer = BufWriter::new(&mut *write_lock);
 
@@ -1316,6 +1332,11 @@ pub fn bam_to_bed_no_counts(
         // we must shift the start position by -1 to convert bam/sam 1 based position to bed 0 based pos
         let shifted_pos = get_shifted_pos(&flags, start_site - 1, end_site);
 
+        if !cut_is_placeable(shifted_pos, chrom_size) {
+            unplaceable += 1;
+            continue;
+        }
+
         // Relevant comment from original bamSitesToWig.py:
         // The bed file needs 6 columns (even though some are dummy)
         // because MACS says so.
@@ -1337,7 +1358,14 @@ pub fn bam_to_bed_no_counts(
 
     drop(writer);
 
-    Ok(())
+    if unplaceable > 0 {
+        eprintln!(
+            "{}: {} cut(s) fell outside the chromosome (length {}) after the shift and were not written",
+            chromosome_name, unplaceable, chrom_size
+        );
+    }
+
+    Ok(unplaceable)
 }
 
 #[allow(clippy::too_many_arguments)]

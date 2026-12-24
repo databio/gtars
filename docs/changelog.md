@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Coverage tracks (`gtars-uniwig`)
 - `gtars uniwig` now counts every read when the counted positions are not in read order. Before, it skipped any position lower than an earlier one, so BAM `shift` bigWigs were too low (5-23% of cuts were missing in the real samples checked). BAM `end` and `core` tracks, and `--streaming` with `-u end`, were wrong when read or region lengths differ. Recompute those tracks. Cut sites written as BED, `start` counts and other BED input were not affected. A BAM file that is not sorted by coordinate is now an error for these counts
+- `gtars uniwig -u shift -y bed` no longer writes a cut that the Tn5 shift puts off the chromosome: before base 0, or at or past the contig's length, as happens for a read at the very end of a short contig. Such a cut sits on no real base, so the bigWig of the same cuts held one fewer. It is now left out of the BED too, and the number left out is reported per chromosome
 
 ### Library complexity (`gtars-uniwig`)
 - `gtars uniwig bamqc --duplicate-counts <file>` also writes how many reads were seen once, twice and so on. `preseq lc_extrap -H` can start from that file instead of reading the BAM again. Single-end reads are copies when they share a start, as with `preseq lc_extrap -B`. Paired-end data is counted by whole fragments, as with `preseq lc_extrap -B -P`
